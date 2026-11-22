@@ -30,18 +30,18 @@ export const shapeIn = (schema: unknown, body: unknown, reads: Array<{ type: str
 
 // A schema property may say its value must be the id of a row the producer was shown ("x-shown": true): an answer that
 // cites a row it was never given is refused, by name, rather than written with a reference no reader can resolve.
-// unseenIn names each such value and where it sits; shownIn says it.
-export const unseenIn = (schema: unknown, body: unknown, ids: Set<string>, at = ""): Array<{ at: string; value: string }> => {
+// unseenIn names each such value and where it sits (with dropping, the values a "drop" mark holds too); shownIn says it.
+export const unseenIn = (schema: unknown, body: unknown, ids: Set<string>, at = "", dropping = false): Array<{ at: string; value: string }> => {
   if (typeof schema !== "object" || schema === null) return []
-  const s = schema as { "x-shown"?: boolean; properties?: Record<string, unknown>; items?: unknown }
+  const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown }
   const bad: Array<{ at: string; value: string }> = []
-  if (s["x-shown"] === true && typeof body === "string" && !ids.has(body)) bad.push({ at: at || "/", value: body })
+  if ((s["x-shown"] === true || (dropping && s["x-shown"] === "drop")) && typeof body === "string" && !ids.has(body)) bad.push({ at: at || "/", value: body })
   if (s.properties && typeof body === "object" && body !== null && !Array.isArray(body)) {
     for (const [k, sub] of Object.entries(s.properties)) {
-      if (k in body) bad.push(...unseenIn(sub, (body as Record<string, unknown>)[k], ids, `${at}/${k}`))
+      if (k in body) bad.push(...unseenIn(sub, (body as Record<string, unknown>)[k], ids, `${at}/${k}`, dropping))
     }
   }
-  if (s.items && Array.isArray(body)) body.forEach((v, i) => bad.push(...unseenIn(s.items, v, ids, `${at}/${i}`)))
+  if (s.items && Array.isArray(body)) body.forEach((v, i) => bad.push(...unseenIn(s.items, v, ids, `${at}/${i}`, dropping)))
   return bad
 }
 export const shownIn = (schema: unknown, body: unknown, ids: Set<string>): string[] =>
@@ -53,8 +53,8 @@ export const shownIn = (schema: unknown, body: unknown, ids: Set<string>): strin
 export type SeqResolved = Array<{ at: string; seq: string; id: string }>
 export const seqsToIds = (schema: unknown, body: unknown, bySeq: Map<string, string>, resolved: SeqResolved = [], at = ""): unknown => {
   if (typeof schema !== "object" || schema === null) return body
-  const s = schema as { "x-shown"?: boolean; properties?: Record<string, unknown>; items?: unknown }
-  if (s["x-shown"] === true && typeof body === "string") {
+  const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown }
+  if ((s["x-shown"] === true || s["x-shown"] === "drop") && typeof body === "string") {
     const id = bySeq.get(body)
     if (id === undefined) return body
     resolved.push({ at: at || "/", seq: body, id })
@@ -67,6 +67,36 @@ export const seqsToIds = (schema: unknown, body: unknown, bySeq: Map<string, str
   }
   if (s.items && Array.isArray(body)) return body.map((v, i) => seqsToIds(s.items, v, bySeq, resolved, `${at}/${i}`))
   return body
+}
+
+// A schema property may instead say "x-shown": "drop": a value naming no row it was shown is left out of what is written,
+// not refused, and said in `dropped` (where it sat, the value). For what an answer relied on (uses): an id copied from a
+// shown row's own references is no reason to refuse the answer, and an id left out passes no credit, as one never named.
+export type ShownDropped = Array<{ at: string; value: string }>
+const GONE = Symbol("dropped")
+export const dropUnshown = (schema: unknown, body: unknown, ids: Set<string>, dropped: ShownDropped = []): unknown => {
+  const go = (schema: unknown, body: unknown, at: string): unknown => {
+    if (typeof schema !== "object" || schema === null) return body
+    const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown }
+    if (s["x-shown"] === "drop" && typeof body === "string" && !ids.has(body)) {
+      dropped.push({ at: at || "/", value: body })
+      return GONE
+    }
+    if (s.properties && typeof body === "object" && body !== null && !Array.isArray(body)) {
+      const out: Record<string, unknown> = { ...(body as Record<string, unknown>) }
+      for (const [k, sub] of Object.entries(s.properties)) {
+        if (!(k in out)) continue
+        const v = go(sub, out[k], `${at}/${k}`)
+        if (v === GONE) delete out[k]
+        else out[k] = v
+      }
+      return out
+    }
+    if (s.items && Array.isArray(body)) return body.map((v, i) => go(s.items, v, `${at}/${i}`)).filter((v) => v !== GONE)
+    return body
+  }
+  const out = go(schema, body, "")
+  return out === GONE ? undefined : out
 }
 
 // A schema property may say its value must be ONE OF what the rows of a shape hold at a path, among the rows the

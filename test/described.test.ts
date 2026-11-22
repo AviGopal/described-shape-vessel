@@ -2081,9 +2081,9 @@ describe("a shown row may be cited by the seq the prompt shows; a row named insi
   // a row too big to show whole: the prompt shows its start as text, and no seq
   const BIG = { shape: "hop", id: "cg-big", seq: 7777, output: { text: "b".repeat(9 * 1024) } }
   const REFS = ["w1", "cg-h1", "cg-big", "g1", "f1", ...POOL.map((r) => r.id)]
-  const cite = async (answer: Record<string, unknown>, refs: string[] = REFS, extra: Array<Record<string, unknown>> = []) => {
+  const cite = async (answer: Record<string, unknown>, refs: string[] = REFS, extra: Array<Record<string, unknown>> = [], schema: object = CITE) => {
     const keep = (SCHEMA as any).schema
-    ;(SCHEMA as any).schema = CITE
+    ;(SCHEMA as any).schema = schema
     const rows = [NAMER, BIG, ...POOL, ...extra]
     INPUTS.push(...(rows as any[]))
     llmContent = JSON.stringify(answer)
@@ -2095,7 +2095,7 @@ describe("a shown row may be cited by the seq the prompt shows; a row named insi
     const calls = discovery.seen.slice(before)
     const prompt = String((calls.find((c) => (c.body as any)?.pointer?.type === "llm_completion")?.body as any)?.pointer?.prompt ?? "")
     const row = (calls.find((c) => (c.body as any)?.pointer?.type === "record_write")?.body as any)?.pointer?.row
-    return { status: r.status, failure: r.body?.failure, prompt, row }
+    return { status: r.status, failure: r.body?.failure, prompt, row, calls }
   }
   const gapOf = (values: string[]) => cite({ evidence_refs: values })
 
@@ -2227,6 +2227,63 @@ describe("a shown row may be cited by the seq the prompt shows; a row named insi
     const r = await cite({ evidence_refs: ["cg-u"] }, [...REFS, "cg-old", ...hops.map((h) => h.id)], [old, ...hops])
     expect(r.prompt).not.toContain('"cg-old"')
     expect([r.status, "context_gap" in r.failure]).toEqual([422, false])
+  })
+  // "x-shown": "drop": a value naming no row shown is left out of what is written and said in shown_dropped, never refused
+  const DROP = { type: "object", properties: { uses: { type: "array", items: { type: "string", "x-shown": "drop" } },
+    evidence_refs: { type: "array", items: { type: "string", "x-shown": true } }, about: { type: "string", "x-shown": "drop" }, note: { type: "string" } } }
+  const drop = (answer: Record<string, unknown>, refs: string[] = REFS, extra: Array<Record<string, unknown>> = [], schema: object = DROP) =>
+    cite(answer, refs, extra, schema)
+  test("[MUST-FAIL] under a drop mark, ids naming no row shown are left out and said where they sat; a shown one is kept", async () => {
+    const r = await drop({ uses: ["cg-h1", "zz-nowhere", "g1"] })
+    expect([r.status, r.row?.uses, r.row?.shown_dropped])
+      .toEqual([200, ["cg-h1"], [{ at: "/uses/1", value: "zz-nowhere" }, { at: "/uses/2", value: "g1" }]])
+  })
+  test("a strict mark beside a drop mark still refuses what was not shown (a guard)", async () => {
+    const r = await drop({ uses: ["zz-u"], evidence_refs: ["zz-e"] })
+    expect([r.status, r.failure?.refused, String(r.failure?.body).includes('/evidence_refs/0 "zz-e" is not a row it was shown')]).toEqual([422, "schema", true])
+  })
+  test("[MUST-FAIL] a refusal after values were dropped says them too", async () => {
+    const r = await drop({ uses: ["zz-u"], evidence_refs: ["zz-e"] })
+    expect([r.status, r.failure?.shown_dropped]).toEqual([422, [{ at: "/uses/0", value: "zz-u" }]])
+  })
+  test("[MUST-FAIL] under a drop mark a shown row named by its seq is that row: kept as its id, and not dropped", async () => {
+    const r = await drop({ uses: ["4242"] })
+    expect([r.status, r.row?.uses, r.row?.seq_resolved, "shown_dropped" in (r.row ?? {})])
+      .toEqual([200, ["cg-h1"], [{ at: "/uses/0", seq: "4242", id: "cg-h1" }], false])
+  })
+  test("[MUST-FAIL] under a drop mark a row a shown hop carried whole, as records holds it, is kept", async () => {
+    const r = await drop({ uses: ["cw1", "zz-nowhere"] }, [...REFS, "h2"])
+    expect([r.status, r.row?.uses, r.row?.shown_dropped]).toEqual([200, ["cw1"], [{ at: "/uses/1", value: "zz-nowhere" }]])
+  })
+  test("each carried row is held to records' row of its own id: two carried rows, each as records holds it, are both kept (a guard)", async () => {
+    const hop = { shape: "hop", id: "cg-h7", role: "walk", output: { shape: "change_wanted", id: "cw3", seq: 7, writer: "ds", role: "described" } }
+    const r = await drop({ uses: ["cw1", "cw3"] }, [...REFS, "h2", "cg-h7"], [hop])
+    expect([r.status, r.row?.uses, "shown_dropped" in (r.row ?? {})]).toEqual([200, ["cw1", "cw3"], false])
+  })
+  test("an answer naming no carried row reads nothing more from records (a guard)", async () => {
+    const r = await drop({ uses: ["zz-nowhere"] }, [...REFS, "h2"])
+    const byIds = r.calls.filter((c) => (c.body as any)?.pointer?.type === "record_read" && Array.isArray((c.body as any)?.pointer?.ids)
+      && (c.body as any).pointer.ids.includes("zz-nowhere"))
+    expect([r.status, byIds.length]).toEqual([200, 0])
+  })
+  test("[MUST-FAIL] a single value under a drop mark naming no row shown is left out, its key with it; a shown one stays", async () => {
+    const gone = await drop({ about: "zz-nowhere", note: "n" })
+    const kept = await drop({ about: "cg-h1" })
+    expect([gone.status, "about" in (gone.row ?? {}), gone.row?.shown_dropped, kept.row?.about, "shown_dropped" in (kept.row ?? {})])
+      .toEqual([200, false, [{ at: "/about", value: "zz-nowhere" }], "cg-h1", false])
+  })
+  test("[MUST-FAIL] a shown_dropped the model wrote is never kept: only this vessel says what it dropped", async () => {
+    const r = await drop({ uses: ["cg-h1"], shown_dropped: [{ at: "/x", value: "forged" }] })
+    expect([r.status, "shown_dropped" in (r.row ?? {})]).toEqual([200, false])
+  })
+  test("[MUST-FAIL] the schema judges what is written: a list left too short by what was dropped is refused", async () => {
+    const short = { ...DROP, properties: { ...DROP.properties, uses: { ...DROP.properties.uses, minItems: 1 } } }
+    const r = await drop({ uses: ["zz-nowhere"] }, REFS, [], short)
+    expect([r.status, r.failure?.refused, r.failure?.shown_dropped]).toEqual([422, "schema", [{ at: "/uses/0", value: "zz-nowhere" }]])
+  })
+  test("[MUST-FAIL] at most 20 dropped values are said", async () => {
+    const r = await drop({ uses: Array.from({ length: 22 }, (_, i) => `zz-${i}`) })
+    expect([r.status, r.row?.uses, r.row?.shown_dropped?.length, r.row?.shown_dropped?.[19]]).toEqual([200, [], 20, { at: "/uses/19", value: "zz-19" }])
   })
   test("the prompt carries no list of ids: what it shows is as before (a guard)", async () => {
     const r = await gapOf(["cg-h1"])

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { authenticate } from "./auth"
-import { check, equalsIn, inIn, quotesIn, malformedTarget, matches, reachIn, seqsToIds, shapeIn, shownIn, targetRowOf, targetSourceOf, targetsOf, unseenIn, type SeqResolved } from "./check"
+import { check, equalsIn, inIn, quotesIn, malformedTarget, matches, reachIn, dropUnshown, seqsToIds, shapeIn, shownIn, targetRowOf, targetSourceOf, targetsOf, unseenIn, type SeqResolved, type ShownDropped } from "./check"
 import { DISCOVERY_URL, KEY, VESSEL_ID } from "./config"
 import { AUTH_SCHEME, RESOLVE } from "./routes"
 import { CHANNEL, DESCRIBED, OWNER, RECORD_READ, RECORD_SUMMARY, RECORD_WRITE, REQUIRES, SHAPE_DESCRIPTIONS, SHAPE_SCHEMA } from "./shapes"
@@ -88,13 +88,17 @@ export const unservedOf = (answer: unknown): string | undefined => {
 }
 // The producer's answer did not fit the schema. Marked, so a caller tells this apart from a 422 passed through from a read
 // or a write: asking again over the same inputs is likely refused the same way, which a pass-through says nothing about.
-const refusedBySchema = (body: string, end: Ending = {}, gap?: ContextGap, resolved: SeqResolved = [], spend?: Spend): Response =>
-  Response.json({ failure: { status: 422, body, refused: "schema", ...end, ...(gap !== undefined ? { context_gap: gap } : {}), ...seqResolvedOf(resolved), ...(spend !== undefined ? { spend } : {}) } }, { status: 422 })
+const refusedBySchema = (body: string, end: Ending = {}, gap?: ContextGap, resolved: SeqResolved = [], spend?: Spend, dropped: ShownDropped = []): Response =>
+  Response.json({ failure: { status: 422, body, refused: "schema", ...end, ...(gap !== undefined ? { context_gap: gap } : {}), ...seqResolvedOf(resolved), ...shownDroppedOf(dropped), ...(spend !== undefined ? { spend } : {}) } }, { status: 422 })
 // The citations this vessel resolved from a seq to a row's id, said on what it writes and on what it refuses after, so a
 // reader can count the answers that went through it (at most 20, as context_gap). This vessel's own record, never the
 // model's: a seq_resolved in what the model wrote is dropped.
 const seqResolvedOf = (resolved: SeqResolved): { seq_resolved?: SeqResolved } =>
   resolved.length > 0 ? { seq_resolved: resolved.slice(0, 20) } : {}
+// The values this vessel left out because they named no row shown, where the schema drops them ("x-shown": "drop"), said
+// the same way: at most 20, and never the model's.
+const shownDroppedOf = (dropped: ShownDropped): { shown_dropped?: ShownDropped } =>
+  dropped.length > 0 ? { shown_dropped: dropped.slice(0, 20) } : {}
 // A citation of a row the producer was shown but may not cite (named inside another row, as a hop's output names the
 // rows it used, or returned by a read whose rows are not this request's) is a gap in what it was shown, not a wrong
 // answer: records charges no one for it. Said only when every value refused is a whole value (a string, or an integer
@@ -563,9 +567,10 @@ const make = async (p: Ask): Promise<Response> => {
   const ending = endingOf(last.result)
   const spend = spendOf(last.result, last.field, promptBytes)
   const resolved: SeqResolved = []
+  const dropped: ShownDropped = []
   const refused = (body: string, gap?: ContextGap): Response => {
     journalRefused(p.shape, gap !== undefined ? "schema, context gap" : "schema", ending, promptBytes)
-    return refusedBySchema(body, ending, gap, resolved, spend)
+    return refusedBySchema(body, ending, gap, resolved, spend, dropped)
   }
   // A row it may cite, named by the seq the prompt showed for it, is that row: its id is what is checked and stored. Only
   // a seq the prompt rendered: a clipped row shows none. A seq two rows shown share (a read answering from another
@@ -576,6 +581,28 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const bySeq = new Map([...idsOfSeq].filter(([, ids]) => ids.size === 1).map(([seq, ids]) => [seq, [...ids][0]]))
   body = seqsToIds(schema.schema, body, bySeq, resolved) as Record<string, unknown>
+  // The rows a value naming a shown row may name. A row the walk's record of a call carried whole (a hop's output: the row
+  // a vessel answered with) was shown too, as the prompt rendered it (after the clip, so a row the clip cut was not). Such
+  // a row is cited as shown only when records holds it with the same stamps (shape, seq, writer, role): read by id only
+  // when an answer cites one, so most answers cost nothing more. It widens only what an answer may cite, never
+  // input_refs, which stay the rows the producer was given.
+  const shownIds = new Set(cited)
+  const unshown = unseenIn(schema.schema, body, shownIds, "", true)
+  if (unshown.length > 0) {
+    const carried = embeddedRows([...shown, ...read])
+    const asked = [...new Set(unshown.map((u) => u.value).filter((id) => carried.has(id)))]
+    if (asked.length > 0) {
+      const held = await records(RECORD_READ, { ids: asked })
+      const stored = held.ok && Array.isArray(held.body) ? held.body as Row[] : []
+      for (const r of stored) {
+        const e = carried.get(String(r.id))
+        if (e && e.shape === r.shape && e.seq === r.seq && e.writer === r.writer && e.role === r.role) shownIds.add(String(r.id))
+      }
+    }
+  }
+  // Where the schema drops what names no row shown ("x-shown": "drop"), it is left out before the answer is checked, so
+  // the schema judges what is written.
+  body = dropUnshown(schema.schema, body, shownIds, dropped) as Record<string, unknown>
   const checked = check(schema.schema as object, body)
   if (!checked.ok) {
     return refused(checked.errors)
@@ -586,26 +613,8 @@ const make = async (p: Ask): Promise<Response> => {
   if (outside.length > 0) {
     return refused(outside.join("; ").slice(0, 1000))
   }
-  // And a value it says names a row the producer was shown must be one of those rows. A row the walk's record of a call
-  // carried whole (a hop's output: the row a vessel answered with) was shown too, as the prompt rendered it (after the
-  // clip, so a row the clip cut was not). Such a row is cited as shown only when records holds it with the same stamps
-  // (shape, seq, writer, role): read by id only when an answer cites one, so most answers cost nothing more. It widens
-  // only what an answer may cite, never input_refs, which stay the rows the producer was given.
-  const shownIds = new Set(cited)
-  let unseen = shownIn(schema.schema, body, shownIds)
-  if (unseen.length > 0) {
-    const carried = embeddedRows([...shown, ...read])
-    const asked = [...new Set(unseen.map((u) => /"([^"]+)" is not a row it was shown/.exec(u)?.[1]).filter((id): id is string => !!id && carried.has(id)))]
-    if (asked.length > 0) {
-      const held = await records(RECORD_READ, { ids: asked })
-      const stored = held.ok && Array.isArray(held.body) ? held.body as Row[] : []
-      for (const r of stored) {
-        const e = carried.get(String(r.id))
-        if (e && e.shape === r.shape && e.seq === r.seq && e.writer === r.writer && e.role === r.role) shownIds.add(String(r.id))
-      }
-      unseen = shownIn(schema.schema, body, shownIds)
-    }
-  }
+  // And a value it says names a row the producer was shown must be one of those rows (held above, with what was dropped).
+  const unseen = shownIn(schema.schema, body, shownIds)
   if (unseen.length > 0) {
     // searched in the rows as the prompt rendered them: a row the budget left out was not shown, and a clipped one shows
     // only its start, as text
@@ -667,13 +676,14 @@ const make = async (p: Ask): Promise<Response> => {
   // exactly (a row's input_refs hold the whole pool it was shown, other requests' rows among them). The selection's,
   // never the model's: a root in what the model wrote is dropped.
   await rootOf()
-  const { context_omitted: _o, oldest_shown_seq: _s, root: _r, seq_resolved: _q, spend: _p, ...said } = body as Record<string, unknown>
+  const { context_omitted: _o, oldest_shown_seq: _s, root: _r, seq_resolved: _q, shown_dropped: _d, spend: _p, ...said } = body as Record<string, unknown>
   const row = {
     ...said,
     shape: p.shape,
     input_refs: cited,
     context_omitted: omitted,
     ...seqResolvedOf(resolved),
+    ...shownDroppedOf(dropped),
     ...(rootId ? { root: rootId } : {}),
     ...(shownSeqs.length > 0 ? { oldest_shown_seq: Math.min(...shownSeqs) } : {}),
     selection_ref: p.selection_ref,

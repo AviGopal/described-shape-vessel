@@ -72,12 +72,15 @@ export const seqsToIds = (schema: unknown, body: unknown, bySeq: Map<string, str
 // A schema property may instead say "x-shown": "drop": a value naming no row it was shown is left out of what is written,
 // not refused, and said in `dropped` (where it sat, the value). For what an answer relied on (uses): an id copied from a
 // shown row's own references is no reason to refuse the answer, and an id left out passes no credit, as one never named.
+// A list says no more of what it dropped than its schema lets it hold (maxItems): what is said is bounded by the owner's
+// own rule for the field, and with none, by the answer itself, whose values these are.
+// A maxItems that is not a whole number of at least 0 fails the schema's own compile (check), so no such row is written.
 export type ShownDropped = Array<{ at: string; value: string }>
 const GONE = Symbol("dropped")
 export const dropUnshown = (schema: unknown, body: unknown, ids: Set<string>, dropped: ShownDropped = []): unknown => {
   const go = (schema: unknown, body: unknown, at: string): unknown => {
     if (typeof schema !== "object" || schema === null) return body
-    const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown }
+    const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown; maxItems?: unknown }
     if (s["x-shown"] === "drop" && typeof body === "string" && !ids.has(body)) {
       dropped.push({ at: at || "/", value: body })
       return GONE
@@ -92,7 +95,12 @@ export const dropUnshown = (schema: unknown, body: unknown, ids: Set<string>, dr
       }
       return out
     }
-    if (s.items && Array.isArray(body)) return body.map((v, i) => go(s.items, v, `${at}/${i}`)).filter((v) => v !== GONE)
+    if (s.items && Array.isArray(body)) {
+      const from = dropped.length
+      const kept = body.map((v, i) => go(s.items, v, `${at}/${i}`)).filter((v) => v !== GONE)
+      if (typeof s.maxItems === "number") dropped.splice(from + s.maxItems)
+      return kept
+    }
     return body
   }
   const out = go(schema, body, "")

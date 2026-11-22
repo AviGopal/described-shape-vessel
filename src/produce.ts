@@ -96,9 +96,9 @@ const refusedBySchema = (body: string, end: Ending = {}, gap?: ContextGap, resol
 const seqResolvedOf = (resolved: SeqResolved): { seq_resolved?: SeqResolved } =>
   resolved.length > 0 ? { seq_resolved: resolved.slice(0, 20) } : {}
 // The values this vessel left out because they named no row shown, where the schema drops them ("x-shown": "drop"), said
-// the same way: at most 20, and never the model's.
+// the same way, as many as the schema lets each list hold (check.ts dropUnshown), and never the model's.
 const shownDroppedOf = (dropped: ShownDropped): { shown_dropped?: ShownDropped } =>
-  dropped.length > 0 ? { shown_dropped: dropped.slice(0, 20) } : {}
+  dropped.length > 0 ? { shown_dropped: dropped } : {}
 // A citation of a row the producer was shown but may not cite (named inside another row, as a hop's output names the
 // rows it used, or returned by a read whose rows are not this request's) is a gap in what it was shown, not a wrong
 // answer: records charges no one for it. Said only when every value refused is a whole value (a string, or an integer

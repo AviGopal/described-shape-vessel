@@ -2281,9 +2281,19 @@ describe("a shown row may be cited by the seq the prompt shows; a row named insi
     const r = await drop({ uses: ["zz-nowhere"] }, REFS, [], short)
     expect([r.status, r.failure?.refused, r.failure?.shown_dropped]).toEqual([422, "schema", [{ at: "/uses/0", value: "zz-nowhere" }]])
   })
-  test("[MUST-FAIL] at most 20 dropped values are said", async () => {
+  test("[MUST-FAIL] a list says no more of what it dropped than its schema lets it hold, first first", async () => {
+    const capped = { ...DROP, properties: { ...DROP.properties, uses: { ...DROP.properties.uses, maxItems: 3 } } }
+    const r = await drop({ uses: Array.from({ length: 22 }, (_, i) => `zz-${i}`) }, REFS, [], capped)
+    expect([r.status, r.row?.uses, r.row?.shown_dropped]).toEqual([200, [], [0, 1, 2].map((i) => ({ at: `/uses/${i}`, value: `zz-${i}` }))])
+  })
+  test("[MUST-FAIL] a list whose schema sets no bound says all it dropped: the answer's own values bound it", async () => {
     const r = await drop({ uses: Array.from({ length: 22 }, (_, i) => `zz-${i}`) })
-    expect([r.status, r.row?.uses, r.row?.shown_dropped?.length, r.row?.shown_dropped?.[19]]).toEqual([200, [], 20, { at: "/uses/19", value: "zz-19" }])
+    expect([r.status, r.row?.shown_dropped?.length, r.row?.shown_dropped?.[21]]).toEqual([200, 22, { at: "/uses/21", value: "zz-21" }])
+  })
+  test("[MUST-FAIL] one list's bound holds only its own drops: a value dropped before it is still said", async () => {
+    const capped = { ...DROP, properties: { about: DROP.properties.about, uses: { ...DROP.properties.uses, maxItems: 1 } } }
+    const r = await drop({ about: "zz-a", uses: ["zz-0", "zz-1"] }, REFS, [], capped)
+    expect([r.status, r.row?.shown_dropped]).toEqual([200, [{ at: "/about", value: "zz-a" }, { at: "/uses/0", value: "zz-0" }]])
   })
   test("the prompt carries no list of ids: what it shows is as before (a guard)", async () => {
     const r = await gapOf(["cg-h1"])

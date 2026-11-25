@@ -1291,6 +1291,21 @@ describe("described-shape vessel", () => {
     expect(results).toEqual({ paraphrase: 422, otherShape: 422, notAString: 422, acrossTwo: 422 })
   })
 
+  test("[GUARD] an x-quotes rule with no paths accepts a run of the row's own id: it proves the row shown was read, not that the words name a failure", async () => {
+    const [inputs, schema, content] = [SCHEMA.inputs, SCHEMA.schema, llmContent]
+    ;(SCHEMA as any).inputs = ["world_changed", "gitDiff"]
+    ;(SCHEMA as any).schema = { type: "object", required: ["what_failed"],
+      properties: { what_failed: { type: "string", "x-quotes": { shape: "gitDiff", min: 20 } } } }
+    INPUTS.push({ shape: "gitDiff", id: "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c", seq: 3, suite: { ran: true, passed: false, regressed: ["a"] } })
+    llmContent = JSON.stringify({ what_failed: "the diff 0f1e2d3c4b5a69788796a5b4 failed" })
+    const r = await askWith(["w1", "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c"])
+    INPUTS.splice(INPUTS.length - 1, 1)
+    ;(SCHEMA as any).inputs = inputs
+    ;(SCHEMA as any).schema = schema
+    llmContent = content
+    expect(r.status).toBe(200)
+  })
+
   test("[GUARD] a schema without x-quotes is answered as before", async () => {
     const [schema, content] = [SCHEMA.schema, llmContent]
     ;(SCHEMA as any).schema = { type: "object", required: ["what_failed"], properties: { what_failed: { type: "string" } } }

@@ -162,13 +162,17 @@ export const equalsIn = (schema: unknown, body: unknown, rows: Array<Record<stri
 // A schema property may say its value must quote what a row the producer was shown holds:
 // "x-quotes": {"shape": <the shown rows' shape>, "paths": [<dotted paths in those rows>], "min": <chars>}. The value must
 // contain, character for character, a run of at least min characters that one of those rows holds as text at one of
-// those paths. An explanation of a failure then carries the failure's own words (a failing assertion from a check's
+// those paths. With no paths, any text the row holds counts, at any depth: a row says what failed in whichever of its
+// fields it ran in (a check's output, a typecheck's, the suite's regressed names), and a list of the fields that may say
+// it refuses the one the list left out. An explanation of a failure then carries the failure's own words (a failing assertion from a check's
 // output), never only a restatement of them, which loses what the next attempt needs. With no shown row holding text at
 // those paths, the value is refused: there is nothing it could quote.
 // Bind it to an input's shape only. The full row is read, as shown for an input; a context row is clipped when large, so a
 // quote from its hidden tail would pass, and a context row the budget leaves out is not shown at all, so every value is
 // refused and the produce stays on offer, asked again with nothing new.
-type QuotesIn = { shape: string; paths: string[]; min: number }
+type QuotesIn = { shape: string; paths?: string[]; min: number }
+const textsOf = (v: unknown): string[] =>
+  typeof v === "string" ? [v] : typeof v === "object" && v !== null ? Object.values(v).flatMap(textsOf) : []
 const quotes = (value: string, text: string, min: number): boolean => {
   for (let i = 0; i + min <= value.length; i++) if (text.includes(value.slice(i, i + min))) return true
   return false
@@ -186,9 +190,9 @@ export const quotesIn = (schema: unknown, body: unknown, rows: Array<Record<stri
   } else if (rule) {
     const min = rule.min
     const texts = rows.filter((r) => String(r.shape) === String(rule.shape))
-      .flatMap((r) => [rule.paths].flat().map((p) => at_(r, String(p)))).filter((t): t is string => typeof t === "string")
+      .flatMap((r) => rule.paths === undefined ? textsOf(r) : [rule.paths].flat().map((p) => at_(r, String(p)))).filter((t): t is string => typeof t === "string")
     if (typeof body !== "string" || !texts.some((t) => quotes(body, t, min))) {
-      bad.push(`${at || "/"} quotes no run of ${min} characters from what the ${rule.shape} row shown holds at ${[rule.paths].flat().join(" or ")}${texts.length === 0 ? " (none shown)" : ""}`)
+      bad.push(`${at || "/"} quotes no run of ${min} characters from what the ${rule.shape} row shown holds${rule.paths === undefined ? "" : ` at ${[rule.paths].flat().join(" or ")}`}${texts.length === 0 ? " (none shown)" : ""}`)
     }
   }
   if (s.properties && typeof body === "object" && body !== null && !Array.isArray(body)) {

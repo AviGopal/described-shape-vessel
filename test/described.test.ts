@@ -1254,6 +1254,43 @@ describe("described-shape vessel", () => {
     expect(results).toEqual({ itemQuotes: 200, itemUnquoted: 422, nullValue: 422, textBesideNumber: 200, onlyNonText: 422 })
   })
 
+  test("[MUST-FAIL] an x-quotes rule with no paths takes a run from any text the shown row holds: a suite's regressed names", async () => {
+    const [inputs, schema, content] = [SCHEMA.inputs, SCHEMA.schema, llmContent]
+    ;(SCHEMA as any).inputs = ["world_changed", "gitDiff"]
+    ;(SCHEMA as any).schema = { type: "object", required: ["what_failed"],
+      properties: { what_failed: { type: "string", "x-quotes": { shape: "gitDiff", min: 20 } } } }
+    // a diff whose only failure is its suite: the check ran green, the suite regressed three of the gap's own tests
+    INPUTS.push({ shape: "gitDiff", id: "gd-s", seq: 3, check: { ran: true, passed: true, out: "3 pass" },
+      suite: { ran: true, passed: false, exit_code: 1, regressed: ["write containment > a write outside the zones is refused", "b", "c"] } })
+    const said = async (what_failed: unknown) => { llmContent = JSON.stringify({ what_failed }); return (await askWith(["w1", "gd-s"])).status }
+    const results = { regressed: await said("the suite regressed write containment > a write outside the zones"),
+      nested: await said("its own check said 3 pass but write containment > a write outside") }
+    INPUTS.splice(INPUTS.length - 1, 1)
+    ;(SCHEMA as any).inputs = inputs
+    ;(SCHEMA as any).schema = schema
+    llmContent = content
+    expect(results).toEqual({ regressed: 200, nested: 200 })
+  })
+
+  test("[GUARD] an x-quotes rule with no paths still refuses a value quoting nothing the row holds, and a row of another shape", async () => {
+    const [inputs, schema, content] = [SCHEMA.inputs, SCHEMA.schema, llmContent]
+    ;(SCHEMA as any).inputs = ["world_changed", "gitDiff", "hop"]
+    ;(SCHEMA as any).schema = { type: "object", required: ["what_failed"],
+      properties: { what_failed: { "x-quotes": { shape: "gitDiff", min: 20 } } } }
+    INPUTS.push({ shape: "gitDiff", id: "gd-g", seq: 3, suite: { ran: true, passed: false, regressed: ["write containment > refused outside", "script runner > a step bound"] } },
+      { shape: "hop", id: "hp-g", seq: 4, role: "walk", out: "a hop's own words, long enough to be quoted whole", input_refs: ["w1"] })
+    const said = async (what_failed: unknown) => { llmContent = JSON.stringify({ what_failed }); return (await askWith(["w1", "gd-g", "hp-g"])).status }
+    const results = { paraphrase: await said("the containment test failed because the write went outside"),
+      otherShape: await said("a hop's own words, long enough to be quoted whole"), notAString: await said(["write containment > refused outside"]),
+      // each text is its own: a run across two of them, as a list joined would read, is no quote
+      acrossTwo: await said("refused outside,script runner") }
+    INPUTS.splice(INPUTS.length - 2, 2)
+    ;(SCHEMA as any).inputs = inputs
+    ;(SCHEMA as any).schema = schema
+    llmContent = content
+    expect(results).toEqual({ paraphrase: 422, otherShape: 422, notAString: 422, acrossTwo: 422 })
+  })
+
   test("[GUARD] a schema without x-quotes is answered as before", async () => {
     const [schema, content] = [SCHEMA.schema, llmContent]
     ;(SCHEMA as any).schema = { type: "object", required: ["what_failed"], properties: { what_failed: { type: "string" } } }

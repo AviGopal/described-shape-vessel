@@ -7,7 +7,7 @@ const ajv = new Ajv({ strict: false })
 // "x-shape-in": {"read": <the read's type>, "keys_of": <the dotted path, in that read's answer, of the object whose keys
 // count>}.
 // The schema's owner writes the rule; this only enforces it, against the answer the prompt was built from.
-type ShapeIn = { read: string; keys_of: string }
+type ShapeIn = { read: string; keys_of: string; also?: string[] }
 export const shapeIn = (schema: unknown, body: unknown, reads: Array<{ type: string; answer: unknown }>, at = "") : string[] => {
   if (typeof schema !== "object" || schema === null) return []
   const s = schema as { "x-shape-in"?: ShapeIn; properties?: Record<string, unknown>; items?: unknown }
@@ -17,7 +17,9 @@ export const shapeIn = (schema: unknown, body: unknown, reads: Array<{ type: str
     const keys = String(rule.keys_of).split(".").reduce<unknown>(
       (v, k) => (typeof v === "object" && v !== null ? (v as Record<string, unknown>)[k] : undefined),
       reads.find((r) => r.type === rule.read)?.answer)
-    if (typeof keys !== "object" || keys === null || !Object.hasOwn(keys, body)) bad.push(`${at || "/"} ${JSON.stringify(body)} is not in ${rule.read}.${rule.keys_of}`)
+    const inKeys = typeof keys === "object" && keys !== null && Object.hasOwn(keys, body)
+    const inAlso = Array.isArray(rule.also) && rule.also.includes(body)
+    if (!inKeys && !inAlso) bad.push(`${at || "/"} ${JSON.stringify(body)} is not in ${rule.read}.${rule.keys_of}`)
   }
   if (s.properties && typeof body === "object" && body !== null && !Array.isArray(body)) {
     for (const [k, sub] of Object.entries(s.properties)) {

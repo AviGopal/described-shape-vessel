@@ -2,6 +2,7 @@
 export const RECORD_READ = "record_read"
 export const RECORD_WRITE = "record_write"
 export const RECORD_SUMMARY = "record_summary"
+export const POSTERIOR = "posterior"
 export const CHANNEL = "channel"
 export const SHAPE_SCHEMA = "shape_schema"
 export const FAILURE = "failure"

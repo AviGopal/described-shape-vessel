@@ -3,7 +3,7 @@ import { authenticate } from "./auth"
 import { check, equalsIn, inIn, quotesIn, malformedTarget, matches, reachIn, dropUnshown, seqsToIds, shapeIn, shownIn, targetRowOf, targetSourceOf, targetsOf, unseenIn, type SeqResolved, type ShownDropped } from "./check"
 import { DISCOVERY_URL, KEY, VESSEL_ID } from "./config"
 import { AUTH_SCHEME, RESOLVE } from "./routes"
-import { CHANNEL, DESCRIBED, OWNER, RECORD_READ, RECORD_SUMMARY, RECORD_WRITE, REQUIRES, SHAPE_DESCRIPTIONS, SHAPE_SCHEMA } from "./shapes"
+import { CHANNEL, DESCRIBED, OWNER, POSTERIOR, RECORD_READ, RECORD_SUMMARY, RECORD_WRITE, REQUIRES, SHAPE_DESCRIPTIONS, SHAPE_SCHEMA } from "./shapes"
 
 // The walk's call protocol, as its rows say it: a started hop names its call (call_id), the selection it was made for
 // (selection_ref) and its kind; a tool's call is "call", a template's calls "run".
@@ -31,9 +31,11 @@ type Answer = { ok: boolean; status: number; body: unknown; text: string }
 // Room for a gitDiff capped at 64 KiB of text where it is made, once JSON-escaped and with its fields.
 const INPUT_ROW_MAX = 96 * 1024
 const CONTEXT_ROW_MAX = 8 * 1024
-// How much of a prompt the context rows may take together. A constant: named debt (agf_j6rpnacxgn8s), to come from an
-// owner row once one writes it.
+// How much of a prompt the context rows may take together. Default fallback when neither the schema nor the channel
+// declares context_budget.
 const CONTEXT_BUDGET = 192 * 1024
+const validBudget = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) && v >= 4096 && v <= 262144 ? v : undefined
 
 /**
  * The rows nested inside the walk's own records of what a call returned (rows of role walk: a hop's output is what a
@@ -210,6 +212,7 @@ const make = async (p: Ask): Promise<Response> => {
   if (channel === undefined || !Array.isArray(channel.calls)) {
     return fail(422, `via_ref ${JSON.stringify(p.via_ref ?? null)} names no channel row`)
   }
+  const budget = validBudget(schema.context_budget) ?? validBudget(channel.context_budget) ?? CONTEXT_BUDGET
   const ins = await records(RECORD_READ, { ids: p.input_refs })
   if (!ins.ok) {
     return fail(ins.status, ins.text, unservedOf(ins.text))
@@ -498,8 +501,8 @@ const make = async (p: Ask): Promise<Response> => {
   // then get a share of their own on top, so a call's large file reads never push out the request's clone or its commit
   // (qa: one shared share starved the kept rows)
   const listed = (r: Row): number => wanted.findIndex((x) => matches(r, x, answersOf))
-  fill(kept, CONTEXT_BUDGET * share, (rs) => newestFirst(rs).sort((a, b) => listed(a) - listed(b)))
-  fill(required, spent + CONTEXT_BUDGET * share)
+  fill(kept, budget * share, (rs) => newestFirst(rs).sort((a, b) => listed(a) - listed(b)))
+  fill(required, spent + budget * share)
   // WHAT A SHOWN REFUSAL NAMES COMES WITH IT. A row naming the rows its reasons compared (against_refs: the walk's skip
   // saying a requirement was not met, and by which row) is fitted next, and then those rows, ahead of the walk's older
   // rows: a producer told "r: required 1 ≠ land_verdict's 0" was shown neither the verdict nor its diff, and asked for a
@@ -507,11 +510,38 @@ const make = async (p: Ask): Promise<Response> => {
   // in, and only the rows it names; a
   // named row that does not fit is said, by id, not dropped in silence. No shape is named here.
   const naming = newestFirst(used.filter((r) => !isInput(r) && Array.isArray(r.against_refs) && r.against_refs.length > 0)).slice(0, 5)
-  fill(naming, CONTEXT_BUDGET)
+  fill(naming, budget)
   const named = new Set(naming.filter((r) => fitted.has(r.id)).flatMap((r) => (r.against_refs as unknown[]).map(String)))
-  fill(used.filter((r) => named.has(r.id) && !isInput(r)), CONTEXT_BUDGET)
+  fill(used.filter((r) => named.has(r.id) && !isInput(r)), budget)
   const namedNotShown = [...named].filter((id) => used.some((r) => r.id === id) && !fitted.has(id)).slice(0, 20)
-  fill(used.filter((x) => !isInput(x)), CONTEXT_BUDGET)
+  if (schema.rank_context === true) {
+    const remaining = used.filter((x) => !isInput(x) && !fitted.has(x.id))
+    const shapes = [...new Set(remaining.map((r) => String(r.shape)))]
+    const score = new Map<string, number>()
+    if (shapes.length > 1) {
+      const postAns = await records(POSTERIOR, { cells: shapes.map((s) => `context|${p.shape}|${s}`) }).catch(() => ({ ok: false, body: null }))
+      const posts = postAns.ok ? (postAns.body as { posts?: unknown } | null)?.posts : undefined
+      if (Array.isArray(posts) && posts.length === shapes.length) {
+        for (let i = 0; i < shapes.length; i++) {
+          const post = posts[i] as { alpha?: unknown; beta?: unknown } | null | undefined
+          const alpha = post?.alpha
+          const beta = post?.beta
+          const mean = typeof alpha === "number" && typeof beta === "number" && Number.isFinite(alpha) && Number.isFinite(beta) && alpha > 0 && beta > 0
+            ? alpha / (alpha + beta)
+            : 0.5
+          score.set(shapes[i], mean)
+        }
+      }
+    }
+    fill(remaining, budget, (rs) => [...rs].sort((a, b) => {
+      const sa = score.get(String(a.shape)) ?? 0.5
+      const sb = score.get(String(b.shape)) ?? 0.5
+      if (Math.abs(sb - sa) > 1e-9) return sb - sa
+      return (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0)
+    }))
+  } else {
+    fill(used.filter((x) => !isInput(x)), budget)
+  }
   const seen = used.filter((r) => isInput(r) || fitted.has(r.id))
   const omitted = used.length - seen.length
   // A whole row the budget left out is named, not only counted: it is one the owner asked to be shown whole (a file the

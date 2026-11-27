@@ -288,3 +288,207 @@ export const reachIn = (targets: Target[], cited: unknown, shown: Array<Record<s
   const said = targets.map((t) => `${t.shape}${t.where ? ` ${JSON.stringify(t.where)}` : ""}`).join(" or ")
   return `r 1 needs a cited row it was shown of ${said}, read after the newest change of it; none cited is one`
 }
+
+const TRACE_ROOT_GATES = new Set(["change_wanted", "gap", "world_changed", "land_verdict", "outcome"])
+const TRACE_MOVE_PREFIXES = ["call/", "produce/", "run/"]
+const isHexId = (s: string): boolean => /^[0-9a-f]{16,}$/i.test(s)
+const isBadSigShape = (s: string, valid: Set<string>): boolean =>
+  s === "" || isHexId(s) || TRACE_MOVE_PREFIXES.some((p) => s.startsWith(p)) || !valid.has(s)
+
+const asRecord = (v: unknown): Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : {}
+
+type ConsumeSpec = { shape: string; bindKey: string }
+const parseConsumes = (v: unknown): ConsumeSpec[] => {
+  const list = Array.isArray(v) ? v : v !== undefined ? [v] : []
+  const out: ConsumeSpec[] = []
+  for (const item of list) {
+    if (typeof item === "string") {
+      out.push({ shape: item, bindKey: "" })
+    } else if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>
+      if (typeof obj.shape === "string") {
+        const bindKey = JSON.stringify(Object.keys(asRecord(obj.binds)).sort())
+        out.push({ shape: obj.shape, bindKey })
+      }
+    }
+  }
+  return out
+}
+
+const isGoTemplateAction = (inner: string): boolean =>
+  inner.startsWith(".") || inner === "end" || /^(range|index|if|with|else)\b/.test(inner)
+
+const isFieldKey = (k: string): boolean => /^[A-Za-z_][A-Za-z0-9_-]*$/.test(k)
+
+const scanPointerStrings = (v: unknown, stepIdx: number, sigInLen: number, at: string, bad: string[]): void => {
+  if (typeof v === "string") {
+    if (v.includes("/walk-trees/") || v.includes("/tmp/")) {
+      bad.push(`${at} embeds a worktree/scratch path instead of a {{ sig.in[...] }} placeholder: ${JSON.stringify(v)}`)
+      return
+    }
+    const stripped = v.replace(/\{\{([\s\S]*?)\}\}/g, (_full, rawInner: string) => {
+      const inner = rawInner.trim()
+      if (inner !== "" && isGoTemplateAction(inner)) return ""
+      if (!inner.endsWith(".")) {
+        const keys = inner.replace(/\[(\d+)\]/g, ".$1").split(".").filter((s) => s.length > 0)
+        if (keys[0] === "sig" && keys[1] === "in" && /^\d+$/.test(keys[2] ?? "") && keys.length >= 4 && keys.slice(3).every(isFieldKey)) {
+          const k = Number(keys[2])
+          if (k < 0 || k >= sigInLen) {
+            bad.push(`${at} placeholder {{${inner}}} indexes sig.in[${k}] out of bounds (sig.in has ${sigInLen} entries)`)
+          }
+          return ""
+        }
+        if (keys[0] === "calls" && /^\d+$/.test(keys[1] ?? "") && keys[2] === "output" && keys.length >= 4 && keys.slice(3).every(isFieldKey)) {
+          const n = Number(keys[1])
+          if (n < 0 || n >= stepIdx) {
+            bad.push(`${at} placeholder {{${inner}}} must reference an earlier call index n < ${stepIdx}`)
+          }
+          return ""
+        }
+      }
+      bad.push(`${at} has malformed placeholder {{${inner}}} (expected sig.in[k].field or calls.n.output.field)`)
+      return ""
+    })
+    if (stripped.includes("{{") || stripped.includes("}}")) {
+      bad.push(`${at} has unclosed {{ }} placeholder in ${JSON.stringify(v)}`)
+    }
+    return
+  }
+  if (Array.isArray(v)) {
+    v.forEach((item, idx) => scanPointerStrings(item, stepIdx, sigInLen, `${at}/${idx}`, bad))
+    return
+  }
+  if (typeof v === "object" && v !== null) {
+    for (const [k, sub] of Object.entries(v)) {
+      scanPointerStrings(sub, stepIdx, sigInLen, `${at}/${k}`, bad)
+    }
+  }
+}
+
+/**
+ * Enforces trace-factorized activity_template generation when schema["x-template-trace"] is set:
+ * (a) calls appear in order in ended episode hops; (b) sig.in/sig.out name valid data shapes and
+ * every sig.out entry is produced by a step; (c) non-root-gate prerequisites are met by sig.in
+ * or an earlier step's output; (d) pointers parameterize worktree paths cleanly.
+ */
+export const templateTraceIn = (
+  schema: unknown,
+  body: unknown,
+  all: Array<Record<string, unknown>>,
+  reqs: Array<Record<string, unknown>>,
+  reads: Array<{ type: string; answer: unknown }>,
+): string[] => {
+  const sObj = asRecord(schema)
+  const rule = sObj["x-template-trace"]
+  if (rule === undefined || rule === null || rule === false) return []
+  const readName = typeof asRecord(rule).read === "string" ? String(asRecord(rule).read) : "shapeDescriptions"
+  const ans = reads.find((r) => r.type === readName)?.answer
+  const dc = asRecord(asRecord(ans).content !== undefined ? asRecord(ans).content : ans)
+  const shapeDescriptions = asRecord(dc.shape_descriptions)
+  const shapeAnswers: Record<string, string> = {}
+  for (const [k, v] of Object.entries(asRecord(dc.shape_answers))) {
+    if (typeof v === "string") shapeAnswers[k] = v
+  }
+  const shapeConsumes: Record<string, ConsumeSpec[]> = {}
+  for (const [k, v] of Object.entries(asRecord(dc.shape_consumes))) {
+    shapeConsumes[k] = parseConsumes(v)
+  }
+
+  const bObj = asRecord(body)
+  const sig = asRecord(bObj.sig)
+  const sigIn = Array.isArray(sig.in) ? sig.in.map(String) : []
+  const sigOut = Array.isArray(sig.out) ? sig.out.map(String) : []
+  const calls = Array.isArray(bObj.calls) ? bObj.calls.filter((c): c is Record<string, unknown> => typeof c === "object" && c !== null && !Array.isArray(c)) : []
+  const callShapes = calls.map((c) => String(c.shape ?? ""))
+  const bad: string[] = []
+
+  // (a) Trace conformance against ended hops in the episode.
+  const ordered = [...all].sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))
+  const startedType = new Map<string, string>()
+  const traceOps: string[] = []
+  for (const r of ordered) {
+    if (r.shape !== "hop") continue
+    if (r.phase === "started" && typeof r.call_id === "string") {
+      const t = typeof r.template_ref === "string" ? "activity_template"
+        : typeof r.pointer_type === "string" ? r.pointer_type : undefined
+      if (t !== undefined) startedType.set(r.call_id, t)
+    } else if (r.phase === "ended") {
+      const t = typeof r.template_ref === "string" ? "activity_template"
+        : typeof r.pointer_type === "string" ? r.pointer_type
+          : typeof r.call_id === "string" ? startedType.get(r.call_id) : undefined
+      if (t !== undefined) traceOps.push(t)
+    }
+  }
+  let ti = 0
+  for (const cs of callShapes) {
+    while (ti < traceOps.length && traceOps[ti] !== cs) ti++
+    if (ti >= traceOps.length) {
+      bad.push(`/calls step shape ${JSON.stringify(cs)} does not appear in order in ended hops [${traceOps.join(", ")}]`)
+      break
+    }
+    ti++
+  }
+
+  // (b) Signature shape hygiene.
+  const activeReqs = reqs.filter((r) => r.retired !== true)
+  const validShapes = new Set<string>([
+    ...Object.keys(shapeDescriptions),
+    ...Object.values(shapeAnswers),
+    ...Object.values(shapeConsumes).flat().map((c) => c.shape),
+    ...activeReqs.flatMap((r) => [r.for, r.needs].filter((x): x is string => typeof x === "string")),
+    ...ordered.map((r) => r.shape).filter((x): x is string => typeof x === "string"),
+  ])
+  for (const [i, shape] of sigIn.entries()) {
+    if (isBadSigShape(shape, validShapes)) bad.push(`/sig/in/${i} ${JSON.stringify(shape)} is not a valid shape name`)
+  }
+  for (const [i, shape] of sigOut.entries()) {
+    if (isBadSigShape(shape, validShapes)) bad.push(`/sig/out/${i} ${JSON.stringify(shape)} is not a valid shape name`)
+  }
+  const producedByCalls = new Set(callShapes.map((cs) => shapeAnswers[cs]).filter((x): x is string => typeof x === "string"))
+  for (const [i, shape] of sigOut.entries()) {
+    if (!producedByCalls.has(shape)) {
+      bad.push(`/sig/out/${i} ${JSON.stringify(shape)} is not produced by any step's shape_answers in calls`)
+    }
+  }
+
+  // (c) External data prerequisites and (d) pointer parameterization.
+  const have = new Set(sigIn)
+  for (const [i, c] of calls.entries()) {
+    const cs = String(c.shape ?? "")
+    const consumeGroups = new Map<string, string[]>()
+    for (const entry of shapeConsumes[cs] ?? []) {
+      if (TRACE_ROOT_GATES.has(entry.shape)) continue
+      const arr = consumeGroups.get(entry.bindKey) ?? []
+      arr.push(entry.shape)
+      consumeGroups.set(entry.bindKey, arr)
+    }
+    for (const shapes of consumeGroups.values()) {
+      if (!shapes.some((s) => have.has(s))) {
+        bad.push(`/calls/${i} (${cs}) requires data shape ${shapes.join(" or ")} not produced earlier or declared in sig.in`)
+      }
+    }
+    const forReqs = activeReqs.filter((r) => String(r.for) === cs && typeof r.needs === "string")
+    const groups = new Map<string, string[]>()
+    for (const r of forReqs) {
+      const need = String(r.needs)
+      if (typeof r.group === "string" && r.group !== "") {
+        const arr = groups.get(r.group) ?? []
+        arr.push(need)
+        groups.set(r.group, arr)
+      } else if (!TRACE_ROOT_GATES.has(need) && !have.has(need)) {
+        bad.push(`/calls/${i} (${cs}) requires ${JSON.stringify(need)} not produced earlier or declared in sig.in`)
+      }
+    }
+    for (const [grp, needs] of groups) {
+      if (!needs.some((n) => TRACE_ROOT_GATES.has(n) || have.has(n))) {
+        bad.push(`/calls/${i} (${cs}) requires one of group ${JSON.stringify(grp)} (${needs.join(", ")}) not produced earlier or declared in sig.in`)
+      }
+    }
+    scanPointerStrings(c.pointer, i, sigIn.length, `/calls/${i}/pointer`, bad)
+    const outShape = shapeAnswers[cs]
+    if (outShape !== undefined) have.add(outShape)
+  }
+
+  return bad
+}

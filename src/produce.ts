@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { authenticate } from "./auth"
-import { check, equalsIn, inIn, quotesIn, malformedTarget, matches, reachIn, dropUnshown, seqsToIds, shapeIn, shownIn, targetRowOf, targetSourceOf, targetsOf, unseenIn, type SeqResolved, type ShownDropped } from "./check"
+import { check, equalsIn, inIn, quotesIn, malformedTarget, matches, reachIn, dropUnshown, seqsToIds, shapeIn, shownIn, targetRowOf, targetSourceOf, targetsOf, templateTraceIn, unseenIn, type SeqResolved, type ShownDropped } from "./check"
 import { DISCOVERY_URL, KEY, VESSEL_ID } from "./config"
 import { AUTH_SCHEME, RESOLVE } from "./routes"
 import { CHANNEL, DESCRIBED, OWNER, POSTERIOR, RECORD_READ, RECORD_SUMMARY, RECORD_WRITE, REQUIRES, SHAPE_DESCRIPTIONS, SHAPE_SCHEMA } from "./shapes"
@@ -506,6 +506,7 @@ const make = async (p: Ask): Promise<Response> => {
     : await records(RECORD_READ, { shape: REQUIRES }).then((a) => (a.ok && Array.isArray(a.body) ? a.body as Row[] : []))
   const reqs = [...reqRows.filter((r) => r.role === OWNER).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))
     .reduce((m, r) => m.set(JSON.stringify([String(r.for), String(r.needs)]), r), new Map<string, Row>()).values()]
+    .filter((r) => r.retired !== true)
   if (hasLatest(reqs.map((q) => q.where))) await rootOf()
   const meets = (r: Row, q: Row): boolean => String(r.shape) === String(q.needs) &&
     Object.entries((q.where ?? {}) as Record<string, unknown>).every(([k, v]) => {
@@ -687,6 +688,12 @@ const make = async (p: Ask): Promise<Response> => {
   const outside = shapeIn(schema.schema, body, answered)
   if (outside.length > 0) {
     return refused(outside.join("; ").slice(0, 1000))
+  }
+  // When the schema declares x-template-trace (activity_template), hold generated templates to the episode's
+  // ended call trace, data-shape signatures, non-root-gate prerequisites and parameterized pointers.
+  const traceErrs = templateTraceIn(schema.schema, body, all, reqs, answered)
+  if (traceErrs.length > 0) {
+    return refused(traceErrs.join("; ").slice(0, 1000))
   }
   // And a value it says names a row the producer was shown must be one of those rows (held above, with what was dropped).
   const unseen = shownIn(schema.schema, body, shownIds)

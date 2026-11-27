@@ -93,6 +93,18 @@ describe("a request asked for with a scope", () => {
     expect(r.body.failure.body).toContain("pointer cwd")
   })
 
+  test("[MUST-FAIL] a bound value is compared as written: the number 40 is not the string \"40\", nor true \"true\"", async () => {
+    answer = { pointer: { type: "git_commit", cwd: CWD, line: "40", staged: "true" }, uses: ["e1"] }
+    const r = await ask({ scope: { call: "git_commit", bound: { cwd: CWD, line: 40 } } })
+    expect(r.status).toBe(422)
+    expect(r.body.failure.refused).toBe("scope")
+    const t = await ask({ scope: { call: "git_commit", bound: { cwd: CWD, staged: true } } })
+    expect(t.status).toBe(422)
+    expect(t.body.failure.refused).toBe("scope")
+    answer = { pointer: { type: "git_commit", cwd: CWD, line: 40, staged: true }, uses: ["e1"] }
+    expect((await ask({ scope: { call: "git_commit", bound: { cwd: CWD, line: 40, staged: true } } })).status).toBe(200)
+  })
+
   test("[MUST-FAIL] a bound field left out is refused: the walk set it, so the answer holds it", async () => {
     answer = { pointer: { type: "git_commit", message: "edit a.ts" }, uses: ["e1"] }
     const r = await ask({ scope: SCOPE })

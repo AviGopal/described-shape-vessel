@@ -447,12 +447,13 @@ const make = async (p: Ask): Promise<Response> => {
     const s = selectionOf(r)
     return (rootId !== "" && r.root === rootId) || (s !== undefined && ownSelection(s))
   }
+  const sharedOwner = (r: Row): boolean => r.role === OWNER && r.root == null && r.selection_ref == null
   // this root's rows of the shape being produced, made before this selection: by the root they name, else their selection's
   const lastMade = Math.max(-1, ...all.filter((r) => r.shape === p.shape && Number(r.seq) < (selectionSeq ?? Infinity) &&
     (r.root ?? selectionOf(r)?.root) === rootId).map((r) => Number(r.seq)))
   const unconsumed = (r: Row): boolean => (entryOf(r) as { answers_a_call?: unknown } | undefined)?.answers_a_call !== true ||
     Number(r.seq) > lastMade
-  const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && ofRoot(r) && unconsumed(r)) : []
+  const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && (ofRoot(r) || sharedOwner(r)) && unconsumed(r)) : []
   // a row that cites one of this produce's inputs: what the requires rows are fitted from (below)
   const citesInput = (r: Row): boolean => [r.input_refs].flat().some((id) => inputIds.includes(String(id)))
   // WHAT A CALL REQUIRES IS SHOWN EARLY. The owner's requires rows ({for, needs, where, latest_by}) gate a call on rows of

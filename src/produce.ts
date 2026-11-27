@@ -25,7 +25,43 @@ type ChannelCall = {
   output_field: string
   producer_field: string
 }
-type Ask = { shape: string; via_ref: string; input_refs: string[]; selection_ref: string; call_id: string; variant?: string }
+type Ask = { shape: string; via_ref: string; input_refs: string[]; selection_ref: string; call_id: string; variant?: string; scope?: unknown }
+// AN ASK MAY NAME THE CALL ITS REQUEST MAKES (scope: {call, bound}): the walk asks for a request to a call it chained to
+// the root's newest row, whose declared inputs that row meets only in part. The call and the fields the walk bound from
+// the row are the ask's own fact, shown to the producer as such, and an answer whose pointer calls another call, or holds
+// another value for a bound field, is refused (refused "scope"), the producer's debit as any refusal is. A field the walk
+// did not bind is the producer's to write. An answer with no pointer declines the call, as on any request: whether the
+// call should be made is the producer's to judge, and the grades', never forced here; a pointer beside it is held to the
+// scope all the same. A bound value is a field of the row, a string, number or boolean, so it is compared as written. A
+// scope naming no call, or bound fields that are not an object of such values, is the caller's to fix and refused before
+// any producer is asked.
+type Scope = { call: string; bound: Record<string, unknown> }
+const scopeOf = (v: unknown): Scope | string | undefined => {
+  if (v === undefined) return undefined
+  const o = typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : {}
+  const bound = o.bound ?? {}
+  const scalar = (x: unknown): boolean => typeof x === "string" || typeof x === "number" || typeof x === "boolean"
+  if (typeof o.call !== "string" || o.call === "" || typeof bound !== "object" || bound === null || Array.isArray(bound) ||
+    !Object.values(bound).every(scalar)) {
+    return `scope ${JSON.stringify(v)} names no call, or its bound fields are not an object of strings, numbers or booleans`
+  }
+  return { call: o.call, bound: bound as Record<string, unknown> }
+}
+const scopeLine = (s: Scope): string => {
+  const set = Object.entries(s.bound).map(([k, v]) => `${k} = ${JSON.stringify(v)}`)
+  return `this request calls ${s.call}; ${set.length > 0 ? `these fields of its pointer are set: ${set.join(", ")}` : "no field of its pointer is set"}`
+}
+// What an answer's pointer does that its ask's scope does not let it: another call, or another value for a bound field.
+// An answer with no pointer is a decline, and declines nothing the scope sets.
+const outOfScope = (s: Scope, body: Record<string, unknown>): string[] => {
+  if (body.pointer === undefined || body.pointer === null) return []
+  const ptr = typeof body.pointer === "object" && !Array.isArray(body.pointer) ? body.pointer as Record<string, unknown> : {}
+  const bad = ptr.type === s.call ? [] : [`this request calls ${s.call}, not ${JSON.stringify(ptr.type ?? null)}`]
+  for (const [k, v] of Object.entries(s.bound)) {
+    if (JSON.stringify(ptr[k]) !== JSON.stringify(v)) bad.push(`pointer ${k} is set to ${JSON.stringify(v)}, not ${JSON.stringify(ptr[k] ?? null)}`)
+  }
+  return bad
+}
 type Answer = { ok: boolean; status: number; body: unknown; text: string }
 
 // Room for a gitDiff capped at 64 KiB of text where it is made, once JSON-escaped and with its fields.
@@ -192,6 +228,8 @@ const resolve = async (pointer: object): Promise<Answer> => {
 export const records = async (shape: string, pointer: object): Promise<Answer> => resolve({ ...pointer, type: shape })
 
 const make = async (p: Ask): Promise<Response> => {
+  const scope = scopeOf(p.scope)
+  if (typeof scope === "string") return fail(422, scope)
   const sch = await records(RECORD_READ, { shape: SHAPE_SCHEMA, where: { target: p.shape } })
   if (!sch.ok) {
     return fail(sch.status, sch.text, unservedOf(sch.text))
@@ -566,6 +604,7 @@ const make = async (p: Ask): Promise<Response> => {
     ...(omitted > 0 ? { omitted: `${omitted} older context rows are not shown` } : {}),
     ...(namedNotShown.length > 0 ? { named_not_shown: `rows a shown refusal names that did not fit: ${namedNotShown.join(", ")}` } : {}),
     ...(notShownWhole.length > 0 ? { not_shown_whole: notShownWhole } : {}),
+    ...(scope !== undefined ? { scope: scopeLine(scope) } : {}),
   })
   const promptBytes = Buffer.byteLength(text)
   let last = { result: {} as Record<string, unknown>, field: "" }
@@ -638,6 +677,11 @@ const make = async (p: Ask): Promise<Response> => {
   if (!checked.ok) {
     return refused(checked.errors)
   }
+  const strayed = scope === undefined ? [] : outOfScope(scope, body)
+  if (strayed.length > 0) {
+    journalRefused(p.shape, "scope", ending, promptBytes)
+    return Response.json({ failure: { status: 422, body: strayed.join("; ").slice(0, 1000), refused: "scope", ...ending, ...seqResolvedOf(resolved), ...shownDroppedOf(dropped), spend } }, { status: 422 })
+  }
   // A value the schema says must name something a read returned (a shape to call, among those served) is held to it
   // here: a description alone did not stop a model copying names that are not shapes.
   const outside = shapeIn(schema.schema, body, answered)
@@ -706,8 +750,10 @@ const make = async (p: Ask): Promise<Response> => {
   // And the request it was made for (root: the selection's root), on every row, so a reader can scope a request's rows
   // exactly (a row's input_refs hold the whole pool it was shown, other requests' rows among them). The selection's,
   // never the model's: a root in what the model wrote is dropped.
+  // And the scope it was asked under, so a reader tells a scoped request (a decline of one included) from any other: the
+  // ask's, never the model's: a scope in what the model wrote is dropped.
   await rootOf()
-  const { context_omitted: _o, oldest_shown_seq: _s, root: _r, seq_resolved: _q, shown_dropped: _d, spend: _p, ...said } = body as Record<string, unknown>
+  const { context_omitted: _o, oldest_shown_seq: _s, root: _r, seq_resolved: _q, shown_dropped: _d, spend: _p, scope: _c, ...said } = body as Record<string, unknown>
   const row = {
     ...said,
     shape: p.shape,
@@ -716,6 +762,7 @@ const make = async (p: Ask): Promise<Response> => {
     ...seqResolvedOf(resolved),
     ...shownDroppedOf(dropped),
     ...(rootId ? { root: rootId } : {}),
+    ...(scope !== undefined ? { scope } : {}),
     ...(shownSeqs.length > 0 ? { oldest_shown_seq: Math.min(...shownSeqs) } : {}),
     selection_ref: p.selection_ref,
     call_id: p.call_id,

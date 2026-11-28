@@ -492,3 +492,41 @@ export const templateTraceIn = (
 
   return bad
 }
+
+const NON_CONSTITUTIONAL_FORBIDDEN = new Set([
+  "answer", "due", "request", "change_wanted", "world_changed", "request_acts", "owner_seeded",
+  "outcome", "land_verdict", "activity_template", "gap", "person_wait", "ask_state",
+  "authentication", "failure", "gitDiff", "hop", "posterior", "record_lapsed", "record_read",
+  "record_summary", "record_wait", "record_wait_exact", "record_write", "selection",
+  "channel", "shape_schema", "shape_description", "arm", "prior", "requires", "credits",
+  "repository", "rhythm", "failure_rule", "infra_window", "hold_fact", "wait_bound",
+])
+
+// Enforces `x-non-constitutional-target: true` on open-topology `shape_schema` proposals: refuses reserved
+// constitutional target names, `ask: true` input declarations, and invalid JSON Schema definitions.
+export const nonConstitutionalTargetIn = (schema: unknown, body: unknown): string[] => {
+  if (typeof schema !== "object" || schema === null || (schema as Record<string, unknown>)["x-non-constitutional-target"] !== true) {
+    return []
+  }
+  const b = asRecord(body)
+  const bad: string[] = []
+  const target = typeof b.target === "string" ? b.target.trim() : ""
+  if (target === "" || NON_CONSTITUTIONAL_FORBIDDEN.has(target)) {
+    bad.push(`/target ${JSON.stringify(b.target ?? null)} is a constitutional shape reserved for owner schemas`)
+  }
+  if (b.ask === true || [b.inputs ?? []].flat().some((e) => typeof e === "object" && e !== null && (e as { ask?: unknown }).ask === true)) {
+    bad.push("/inputs open shape_schema may not declare ask: true")
+  }
+  if (typeof b.schema !== "object" || b.schema === null || Array.isArray(b.schema)) {
+    bad.push("/schema must be a JSON Schema object")
+  } else {
+    try {
+      const ok = ajv.validateSchema(b.schema as object)
+      if (!ok) bad.push(`/schema invalid JSON Schema: ${ajv.errorsText(ajv.errors)}`)
+      else ajv.compile(b.schema as object)
+    } catch (e) {
+      bad.push(`/schema invalid JSON Schema: ${String((e as Error)?.message ?? e)}`)
+    }
+  }
+  return bad
+}

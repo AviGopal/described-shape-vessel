@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { authenticate } from "./auth"
-import { check, equalsIn, inIn, quotesIn, malformedTarget, matches, reachIn, dropUnshown, seqsToIds, shapeIn, shownIn, targetRowOf, targetSourceOf, targetsOf, templateTraceIn, unseenIn, type SeqResolved, type ShownDropped } from "./check"
+import { check, equalsIn, inIn, nonConstitutionalTargetIn, quotesIn, malformedTarget, matches, reachIn, dropUnshown, seqsToIds, shapeIn, shownIn, targetRowOf, targetSourceOf, targetsOf, templateTraceIn, unseenIn, type SeqResolved, type ShownDropped } from "./check"
 import { DISCOVERY_URL, KEY, VESSEL_ID } from "./config"
 import { AUTH_SCHEME, RESOLVE } from "./routes"
 import { CHANNEL, DESCRIBED, OWNER, POSTERIOR, RECORD_READ, RECORD_SUMMARY, RECORD_WRITE, REQUIRES, SHAPE_DESCRIPTIONS, SHAPE_SCHEMA } from "./shapes"
@@ -694,6 +694,10 @@ const make = async (p: Ask): Promise<Response> => {
   const traceErrs = templateTraceIn(schema.schema, body, all, reqs, answered)
   if (traceErrs.length > 0) {
     return refused(traceErrs.join("; ").slice(0, 1000))
+  }
+  const nonConstErrs = nonConstitutionalTargetIn(schema.schema, body)
+  if (nonConstErrs.length > 0) {
+    return refused(nonConstErrs.join("; ").slice(0, 1000))
   }
   // And a value it says names a row the producer was shown must be one of those rows (held above, with what was dropped).
   const unseen = shownIn(schema.schema, body, shownIds)

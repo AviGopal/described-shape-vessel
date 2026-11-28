@@ -143,6 +143,19 @@ describe("templateTraceIn", () => {
       calls: [{ shape: "fs_read", pointer: { cwd: "{{ sig.in[0].cwd }}" } }],
     }
     expect(templateTraceIn(TRACE_SCHEMA, rootGateAllowed, fsAll, BASE_REQS, READS)).toEqual([])
+
+    const reqsWithStab: Row[] = [
+      ...BASE_REQS,
+      { shape: "requires", role: "owner", seq: 3, for: "activity_template", needs: "stability", where: { keeps_up: true } },
+    ]
+    const nestedStab = {
+      sig: { in: ["gitWorktree"], out: ["gitCommitResult"] },
+      calls: [
+        { shape: "git_commit", pointer: { cwd: "{{ sig.in[0].cwd }}", message: "fix" } },
+        { shape: "activity_template", pointer: { template_ref: "tmpl-prev" } },
+      ],
+    }
+    expect(templateTraceIn(TRACE_SCHEMA, nestedStab, BASE_ALL, reqsWithStab, READS)).toEqual([])
   })
 
   test("[MUST-FAIL] check (d): rejects /walk-trees/, /tmp/, out-of-bounds sig.in, backward/self calls.n.output, and malformed placeholders", () => {

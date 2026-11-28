@@ -289,7 +289,7 @@ export const reachIn = (targets: Target[], cited: unknown, shown: Array<Record<s
   return `r 1 needs a cited row it was shown of ${said}, read after the newest change of it; none cited is one`
 }
 
-const TRACE_ROOT_GATES = new Set(["change_wanted", "gap", "world_changed", "land_verdict", "outcome"])
+const TRACE_ROOT_GATES = new Set(["change_wanted", "gap", "world_changed", "land_verdict", "outcome", "stability"])
 const TRACE_MOVE_PREFIXES = ["call/", "produce/", "run/"]
 const isHexId = (s: string): boolean => /^[0-9a-f]{16,}$/i.test(s)
 const isBadSigShape = (s: string, valid: Set<string>): boolean =>
@@ -495,7 +495,7 @@ export const templateTraceIn = (
 
 const NON_CONSTITUTIONAL_FORBIDDEN = new Set([
   "answer", "due", "request", "change_wanted", "world_changed", "request_acts", "owner_seeded",
-  "outcome", "land_verdict", "activity_template", "gap", "person_wait", "ask_state",
+  "outcome", "land_verdict", "activity_template", "gap", "gapObservation", "stability", "person_wait", "ask_state",
   "authentication", "failure", "gitDiff", "hop", "posterior", "record_lapsed", "record_read",
   "record_summary", "record_wait", "record_wait_exact", "record_write", "selection",
   "channel", "shape_schema", "shape_description", "arm", "prior", "requires", "credits",

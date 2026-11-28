@@ -25,7 +25,7 @@ describe("nonConstitutionalTargetIn", () => {
   })
 
   test("[MUST-FAIL] refuses reserved constitutional target names, ask: true, and invalid JSON Schemas", () => {
-    for (const forbidden of ["request", "outcome", "shape_schema", "gap", "gitDiff"]) {
+    for (const forbidden of ["request", "outcome", "shape_schema", "gap", "gapObservation", "stability", "gitDiff"]) {
       const errs = nonConstitutionalTargetIn(OPEN_META_SCHEMA, {
         target: forbidden,
         description: "bad overwrite",

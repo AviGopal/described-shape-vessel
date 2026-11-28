@@ -173,14 +173,19 @@ const endingOf = (result: Record<string, unknown>): Ending => {
 // row written and on every refusal after the channel answered, so the spend of every produce, kept or refused, can be
 // counted from the rows. It is bookkeeping, never evidence: no prompt shows it (unspent), so it costs no later producer a
 // byte. This vessel's own record: a spend in what the model wrote is dropped.
-type Spend = Ending & { model?: string; fallback_from?: string; prompt_bytes: number }
+type Spend = Ending & { model?: string; fallback_from?: string; prompt_bytes: number; input_tokens?: number; cost_usd?: number }
 const spendOf = (result: Record<string, unknown>, producerField: string, promptBytes: number): Spend => {
   const model = producerField !== "" ? result[producerField] : undefined
   const from = result.fallback_from
+  const u = result.usage as { input_tokens?: unknown; cost_usd?: unknown } | undefined
+  const inTok = u?.input_tokens
+  const costUsd = u?.cost_usd
   return {
     ...endingOf(result),
     ...(typeof model === "string" && model !== "" ? { model } : {}), ...(typeof from === "string" && from !== "" ? { fallback_from: from } : {}),
     prompt_bytes: promptBytes,
+    ...(typeof inTok === "number" && Number.isFinite(inTok) && inTok >= 0 ? { input_tokens: inTok } : {}),
+    ...(typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 ? { cost_usd: costUsd } : {}),
   }
 }
 // A spend is left out wherever it sits in a row (a hop's output is the produced row, spend and all) or in a read's
@@ -408,7 +413,8 @@ const make = async (p: Ask): Promise<Response> => {
   const answered: Array<{ type: string; answer: unknown }> = []
   // A read pointer value {"x-inputs": true} is bound to the ids of the input rows shown, so a read the owner scopes to
   // the request (record_lapsed's asks) answers about this request alone.
-  const inputIds = used.filter(isInput).map((r) => r.id)
+  const inputRows = used.filter(isInput)
+  const inputIds = inputRows.map((r) => r.id)
   // A read pointer value {"x-since": "<shape>"} is bound to the sequence number of the newest row of that shape (0 when
   // there is none), so a read the owner scopes to a window (after_seq) reads what happened since that shape was last
   // written: a retrospective reads since the previous one (the USER: "on this one horizon"). Counted by records'
@@ -424,14 +430,43 @@ const make = async (p: Ask): Promise<Response> => {
     for (const [k, v] of Object.entries(pointer)) {
       const o = typeof v === "object" && v !== null ? v as Record<string, unknown> : undefined
       if (o?.["x-inputs"] === true) { out.push([k, inputIds]); continue }
+      if (typeof o?.["x-inputs"] === "string" && o["x-inputs"].length > 0) {
+        const field = String(o["x-inputs"])
+        const vals = [...new Set(inputRows.map((r) => (Object.hasOwn(r, field) ? r[field] : undefined)).filter((x) => x !== undefined && x !== null && x !== ""))]
+        if (vals.length === 0) return { unbound: `${k}: input rows lack ${field}` }
+        out.push([k, vals.length === 1 ? vals[0] : vals]); continue
+      }
       if (typeof o?.["x-since"] === "string") {
         const n = await sinceOf(String(o["x-since"]))
         if (n === undefined) return { unbound: `${k}: the newest ${String(o["x-since"])} could not be counted` }
         out.push([k, n]); continue
       }
+      if (o !== undefined && !Array.isArray(v)) {
+        const sub = await bound(o)
+        if ("unbound" in sub) return sub
+        out.push([k, sub]); continue
+      }
       out.push([k, v])
     }
     return Object.fromEntries(out)
+  }
+  const rawReadsBudget = (schema as { reads_budget?: unknown }).reads_budget
+  const readsBudget = typeof rawReadsBudget === "number" && Number.isFinite(rawReadsBudget) && rawReadsBudget > 0 ? rawReadsBudget : 65_536
+  const boundReadRows = (body: unknown, type: string): unknown => {
+    if (type !== RECORD_READ || !Array.isArray(body)) return body
+    if (JSON.stringify(body).length <= readsBudget) return body
+    const sorted = body
+      .map((item, idx) => ({ item, idx }))
+      .sort((a, b) => (Number((b.item as Row)?.seq ?? 0) - Number((a.item as Row)?.seq ?? 0)) || (b.idx - a.idx))
+    const picked: unknown[] = []
+    let readSpent = 0
+    for (const { item } of sorted) {
+      const sz = JSON.stringify(item).length + (picked.length === 0 ? 2 : 1)
+      if (readSpent + sz > readsBudget) continue
+      readSpent += sz
+      picked.push(item)
+    }
+    return picked.reverse()
   }
   // A read the owner marks shown (shown: true, taken off before it is sent): its rows count as shown, and are cited,
   // whatever they cite. Without it a read row counts only when it cites an input row (below), which keeps a grader of one
@@ -446,11 +481,12 @@ const make = async (p: Ask): Promise<Response> => {
     if (!r.ok) {
       return fail(r.status, r.text, unservedOf(r.text))
     }
-    // What a read answers is shown and cited as it is, less any spend in it, which is never shown
-    const body = unspent(r.body)
+    // What a read answers is shown and cited as it is (bounded by reads_budget for record_read), less any spend in it
+    const pType = String((pointer as { type?: unknown }).type ?? "")
+    const body = boundReadRows(unspent(r.body), pType)
     looked.push(body)
     if (mark === true) ownerShown.push(body)
-    answered.push({ type: String((pointer as { type?: unknown }).type), answer: body })
+    answered.push({ type: pType, answer: body })
   }
   // A row the schema shows only as context is cut past a size and marked as cut, so one oversized row (a tool's whole
   // stdout recorded in a hop) cannot push every prompt that reads it past the model's input ceiling; it still counts as
@@ -573,10 +609,20 @@ const make = async (p: Ask): Promise<Response> => {
         }
       }
     }
+    // Precompute byte size buckets (log2 powers of two from 256 B) once so equal-posterior tie-breaks form a strict
+    // weak order (transitive, permutation-invariant) without repeating JSON serialization inside the comparator.
+    const sizeBucket = score.size > 0
+      ? new Map(remaining.map((r) => [r.id, Math.floor(Math.log2(Math.max(256, JSON.stringify(shownAs(r)).length)))]))
+      : undefined
     fill(remaining, budget, (rs) => [...rs].sort((a, b) => {
       const sa = score.get(String(a.shape)) ?? 0.5
       const sb = score.get(String(b.shape)) ?? 0.5
       if (Math.abs(sb - sa) > 1e-9) return sb - sa
+      if (sizeBucket !== undefined) {
+        const ba = sizeBucket.get(a.id) ?? 0
+        const bb = sizeBucket.get(b.id) ?? 0
+        if (ba !== bb) return ba - bb
+      }
       return (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0)
     }))
   } else {

@@ -11,7 +11,7 @@ import { onServeError } from "../src/serve-error"
 const NODE_KEY = "node-key-for-no-answer-test"
 
 let discovery: Fake
-let reset: ReturnType<typeof Bun.listen>
+let reset: { port: number; stop: (closeActiveConnections?: boolean) => void }
 // how identity answers each connection: closed on its first bytes, a 200 whose body breaks off, a 429 (too many asks), a 403
 // (it refuses the key), or a 200 with no data
 let mode: "reset" | "cut" | "busy" | "forbidden" | "no-data" = "reset"

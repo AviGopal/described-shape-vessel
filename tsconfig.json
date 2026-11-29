@@ -4,5 +4,5 @@
     "lib": ["ESNext"], "types": ["bun-types"],
     "strict": true, "noEmit": true, "skipLibCheck": true
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts"]
 }

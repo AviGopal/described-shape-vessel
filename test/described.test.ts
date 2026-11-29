@@ -14,7 +14,7 @@ const CHANNEL = {
   calls: [{ pointer: { type: "llm_completion", model: "model-asked" }, input_field: "prompt", output_field: "content", producer_field: "model" }],
 }
 
-const INPUTS = [
+const INPUTS: Array<Record<string, any>> = [
   { shape: "world_changed", id: "w1", what: "the question" },
   { shape: "hop", id: "h1", output: { text: "data a request fetched" } },
   { shape: "failure", id: "f1", body: "a draft answer from an earlier attempt" },
@@ -1431,7 +1431,7 @@ describe("described-shape vessel", () => {
       [{ shape: "uiViewState", where: "region" }, "target 0's where is not a map of fields to values"],
       [{ shape: "uiViewState", where: null }, "target 0's where is not a map of fields to values"],
     ]
-    const ones = []
+    const ones: Array<{ status: number; said: string }> = []
     for (const [target] of cases) ones.push(await grade(target, 1))
     const zero = await grade({ where: null }, 0) // a grade of 0 is held to nothing: taken whatever the targets
     ;(SCHEMA as any).inputs = inputs
@@ -2403,7 +2403,7 @@ describe("what each produce cost and who answered it: kept as spend, and never s
   })
   test("[MUST-FAIL] the fill spends nothing on spend: rows that fill the budget exactly without it still all fit", async () => {
     // 64 context rows of exactly 3072 bytes as shown fill the 192 KiB budget to the byte; each also carries a spend
-    const sized = (i: number) => {
+    const sized = (i: number): Record<string, any> => {
       const r: Record<string, any> = { shape: "hop", id: `sp-q${i}`, seq: 3000 + i, output: { text: "" } }
       r.output.text = "q".repeat(3072 - JSON.stringify(r).length)
       return { ...r, spend: SPENT }

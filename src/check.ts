@@ -15,7 +15,7 @@ export const shapeIn = (schema: unknown, body: unknown, reads: Array<{ type: str
     const keys = String(rule.keys_of).split(".").reduce<unknown>(
       (v, k) => (typeof v === "object" && v !== null ? (v as Record<string, unknown>)[k] : undefined),
       reads.find((r) => r.type === rule.read)?.answer)
-    const inKeys = typeof keys === "object" && keys !== null && Object.hasOwn(keys, body)
+    const inKeys = typeof keys === "object" && keys !== null && !Array.isArray(keys) && Object.hasOwn(keys, body)
     const inAlso = Array.isArray(rule.also) && rule.also.includes(body)
     if (!inKeys && !inAlso) bad.push(`${at || "/"} ${JSON.stringify(body)} is not in ${rule.read}.${rule.keys_of}`)
   }

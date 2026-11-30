@@ -7,7 +7,7 @@ const asRecord = (v: unknown): Record<string, unknown> =>
 
 type ShapeIn = { read: string; keys_of: string; also?: string[] }
 export const shapeIn = (schema: unknown, body: unknown, reads: Array<{ type: string; answer: unknown }>, at = ""): string[] => {
-  if (typeof schema !== "object" || schema === null) return []
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return []
   const s = schema as { "x-shape-in"?: ShapeIn; properties?: Record<string, unknown>; items?: unknown }
   const bad: string[] = []
   const rule = s["x-shape-in"]
@@ -29,7 +29,7 @@ export const shapeIn = (schema: unknown, body: unknown, reads: Array<{ type: str
 }
 
 export const unseenIn = (schema: unknown, body: unknown, ids: Set<string>, at = "", dropping = false): Array<{ at: string; value: string }> => {
-  if (typeof schema !== "object" || schema === null) return []
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return []
   const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown }
   const bad: Array<{ at: string; value: string }> = []
   if ((s["x-shown"] === true || (dropping && s["x-shown"] === "drop")) && typeof body === "string" && !ids.has(body)) {
@@ -49,7 +49,7 @@ export const shownIn = (schema: unknown, body: unknown, ids: Set<string>): strin
 
 export type SeqResolved = Array<{ at: string; seq: string; id: string }>
 export const seqsToIds = (schema: unknown, body: unknown, bySeq: Map<string, string>, resolved: SeqResolved = [], at = ""): unknown => {
-  if (typeof schema !== "object" || schema === null) return body
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return body
   const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown }
   if ((s["x-shown"] === true || s["x-shown"] === "drop") && typeof body === "string") {
     const id = bySeq.get(body)
@@ -70,7 +70,7 @@ export type ShownDropped = Array<{ at: string; value: string }>
 const GONE = Symbol("dropped")
 export const dropUnshown = (schema: unknown, body: unknown, ids: Set<string>, dropped: ShownDropped = []): unknown => {
   const go = (sub: unknown, val: unknown, at: string): unknown => {
-    if (typeof sub !== "object" || sub === null) return val
+    if (typeof sub !== "object" || sub === null || Array.isArray(sub)) return val
     const s = sub as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown; maxItems?: unknown }
     if (s["x-shown"] === "drop" && typeof val === "string" && !ids.has(val)) {
       dropped.push({ at: at || "/", value: val })
@@ -121,7 +121,7 @@ const NON_CONSTITUTIONAL_FORBIDDEN = new Set([
 ])
 
 export const nonConstitutionalTargetIn = (schema: unknown, body: unknown): string[] => {
-  if (typeof schema !== "object" || schema === null || (schema as Record<string, unknown>)["x-non-constitutional-target"] !== true) return []
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema) || (schema as Record<string, unknown>)["x-non-constitutional-target"] !== true) return []
   const b = asRecord(body)
   const bad: string[] = []
   const target = typeof b.target === "string" ? b.target.trim() : ""

@@ -283,7 +283,14 @@ const make = async (p: Ask): Promise<Response> => {
   body = dropUnshown(schema.schema, body, shownIds, dropped) as Record<string, unknown>
   const checked = check(schema.schema as object, body)
   if (!checked.ok) return refused(checked.errors)
-  for (const errs of [shapeIn(schema.schema, body, answered), nonConstitutionalTargetIn(schema.schema, body)]) if (errs.length > 0) return refused(errs.join("; ").slice(0, 1000))
+  const extraReserved = new Set<string>()
+  for (const r of [...all, ...read]) if (r.shape === SHAPE.SCHEMA && r.role === "owner" && typeof r.target === "string") extraReserved.add(r.target)
+  for (const a of answered) {
+    const ans = a.answer as { shape_answers?: unknown; content?: { shape_answers?: unknown } } | undefined
+    const sa = (ans?.shape_answers ?? ans?.content?.shape_answers) as Record<string, unknown> | undefined
+    if (sa && typeof sa === "object") for (const v of Object.values(sa)) if (typeof v === "string") extraReserved.add(v)
+  }
+  for (const errs of [shapeIn(schema.schema, body, answered), nonConstitutionalTargetIn(schema.schema, body, extraReserved)]) if (errs.length > 0) return refused(errs.join("; ").slice(0, 1000))
   const unseen = shownIn(schema.schema, body, shownIds)
   if (unseen.length > 0) {
     const returned = looked.flatMap((a) => Array.isArray(a) ? a.filter((x): x is Row => typeof x?.id === "string") : [])

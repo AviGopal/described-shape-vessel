@@ -112,20 +112,20 @@ export const check = (schema: object, body: unknown): { ok: boolean; errors: str
 }
 
 const NON_CONSTITUTIONAL_FORBIDDEN = new Set([
-  "answer", "due", "request", "change_wanted", "world_changed", "owner_seeded",
-  "outcome", "land_verdict", "activity_template", "gap", "gapObservation", "stability", "person_wait", "ask_state",
-  "authentication", "failure", "gitDiff", "hop", "posterior", "record_lapsed", "record_read",
+  "answer", "due", "request", "world_changed", "owner_seeded",
+  "outcome", "activity_template", "gap", "gapObservation", "stability", "person_wait", "ask_state",
+  "authentication", "failure", "hop", "posterior", "record_lapsed", "record_read",
   "record_summary", "record_wait", "record_wait_exact", "record_write", "selection",
   "channel", "shape_schema", "shape_description", "arm", "prior", "requires", "credits",
   "repository", "rhythm", "failure_rule", "infra_window", "hold_fact", "wait_bound",
 ])
 
-export const nonConstitutionalTargetIn = (schema: unknown, body: unknown): string[] => {
+export const nonConstitutionalTargetIn = (schema: unknown, body: unknown, extraReserved?: ReadonlySet<string>): string[] => {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema) || (schema as Record<string, unknown>)["x-non-constitutional-target"] !== true) return []
   const b = asRecord(body)
   const bad: string[] = []
   const target = typeof b.target === "string" ? b.target.trim() : ""
-  if (target === "" || NON_CONSTITUTIONAL_FORBIDDEN.has(target)) {
+  if (target === "" || NON_CONSTITUTIONAL_FORBIDDEN.has(target) || extraReserved?.has(target) === true) {
     bad.push(`/target ${JSON.stringify(b.target ?? null)} is a constitutional shape reserved for owner schemas`)
   }
   if (b.ask === true || [b.inputs ?? []].flat().some((e) => typeof e === "object" && e !== null && (e as { ask?: unknown }).ask === true)) {

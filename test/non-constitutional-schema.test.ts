@@ -24,8 +24,8 @@ describe("nonConstitutionalTargetIn", () => {
     expect(nonConstitutionalTargetIn({ type: "object" }, { target: "request", ask: true, schema: {} })).toEqual([])
   })
 
-  test("[MUST-FAIL] refuses reserved constitutional target names, ask: true, and invalid JSON Schemas", () => {
-    for (const forbidden of ["request", "outcome", "shape_schema", "gap", "gapObservation", "stability", "gitDiff"]) {
+  test("[MUST-FAIL] refuses reserved constitutional target names, extraReserved targets, ask: true, and invalid JSON Schemas", () => {
+    for (const forbidden of ["request", "outcome", "shape_schema", "gap", "gapObservation", "stability"]) {
       const errs = nonConstitutionalTargetIn(OPEN_META_SCHEMA, {
         target: forbidden,
         description: "bad overwrite",
@@ -35,6 +35,14 @@ describe("nonConstitutionalTargetIn", () => {
       expect(errs.length).toBeGreaterThan(0)
       expect(errs[0]).toContain("constitutional")
     }
+    const dynErrs = nonConstitutionalTargetIn(OPEN_META_SCHEMA, {
+      target: "gitDiff",
+      description: "bad dynamic overwrite",
+      schema: { type: "object" },
+      inputs: ["gap"],
+    }, new Set(["gitDiff"]))
+    expect(dynErrs.length).toBeGreaterThan(0)
+    expect(dynErrs[0]).toContain("constitutional")
 
     const askTop = nonConstitutionalTargetIn(OPEN_META_SCHEMA, {
       target: "repo_dependency_digest",

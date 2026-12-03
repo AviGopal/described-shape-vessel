@@ -115,7 +115,7 @@ const make = async (p: Ask): Promise<Response> => {
     return [from === undefined ? r : { ...r, ...Object.fromEntries(take.filter((k) => from[k] !== undefined).map((k) => [k, from[k]])) }]
   })
   const inputs = new Set((schema.inputs as unknown[]).map((e) => typeof e === "object" && e !== null ? String((e as { shape?: unknown }).shape) : String(e)))
-  if (used.some((r) => inputs.has(String(r.shape)) && r.root !== undefined)) await rootOf()
+  if (used.some((r) => r.root !== undefined || r.gap_id !== undefined)) await rootOf()
   const isInput = (r: Row): boolean => inputs.has(String(r.shape)) && !elsewhere(r)
   const entryOf = (r: Row): Entry | undefined => wanted.find((x) => matches(r, x)) as Entry | undefined
   const left = new Set<string>(), newest = new Map<string, Row>()
@@ -140,9 +140,10 @@ const make = async (p: Ask): Promise<Response> => {
     for (const [k, v] of Object.entries(pointer)) {
       const o = typeof v === "object" && v !== null ? v as Record<string, unknown> : undefined
       if (o?.["x-inputs"] === true) { out.push([k, inputIds]); continue }
-      if (typeof o?.["x-inputs"] === "string" && o["x-inputs"].length > 0) {
-        const field = String(o["x-inputs"]), vals = [...new Set(inputRows.map((r) => (Object.hasOwn(r, field) ? r[field] : undefined)).filter((x) => x !== undefined && x !== null && x !== ""))]
-        if (vals.length === 0) return { unbound: `${k}: input rows lack ${field}` }
+      if ((typeof o?.["x-inputs"] === "string" && o["x-inputs"].length > 0) || Array.isArray(o?.["x-inputs"])) {
+        const fields = [o["x-inputs"]].flat().filter((x): x is string => typeof x === "string" && x.length > 0)
+        const vals = fields.map((f) => [...new Set(inputRows.map((r) => (Object.hasOwn(r, f) ? r[f] : undefined)).filter((x) => x !== undefined && x !== null && x !== ""))]).find((v) => v.length > 0) ?? []
+        if (vals.length === 0) { if (o.optional === true) continue; return { unbound: `${k}: input rows lack ${fields.join("|")}` } }
         out.push([k, vals.length === 1 ? vals[0] : vals]); continue
       }
       if (typeof o?.["x-since"] === "string") {
@@ -167,10 +168,10 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const looked: unknown[] = [], answered: Array<{ type: string; answer: unknown }> = [], ownerShown: unknown[] = []
   for (const marked of [schema.reads ?? []].flat() as object[]) {
-    const { shown: mark, ...pointer } = marked as Record<string, unknown>, ptr = await bound(pointer)
-    if ("unbound" in ptr) return fail(502, String(ptr.unbound))
+    const { shown: mark, optional, ...pointer } = marked as Record<string, unknown>, ptr = await bound(pointer)
+    if ("unbound" in ptr) { if (optional === true) continue; return fail(502, String(ptr.unbound)) }
     const r = await resolve(ptr)
-    if (!r.ok) return fail(r.status, r.text, unservedOf(r.text))
+    if (!r.ok) { if (optional === true) continue; return fail(r.status, r.text, unservedOf(r.text)) }
     const pType = String((pointer as { type?: unknown }).type ?? ""), body = boundReadRows(unspent(r.body), pType)
     looked.push(body); if (mark === true) ownerShown.push(body); answered.push({ type: pType, answer: body })
   }

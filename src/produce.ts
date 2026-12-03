@@ -181,7 +181,7 @@ const make = async (p: Ask): Promise<Response> => {
   const order = new Map(used.map((r, i) => [r.id, typeof r.seq === "number" ? r.seq : i]))
   const newestFirst = (rs: Row[]): Row[] => [...rs].sort((a, b) => (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0))
   const share = typeof schema.keep_share === "number" && schema.keep_share > 0 && schema.keep_share <= 1 ? schema.keep_share : 0
-  if (share > 0) await rootOf()
+  if (share > 0 || schema.rank_context === true) await rootOf()
   const byIdAll = new Map(all.map((r) => [String(r.id), r]))
   const ofRoot = (r: Row): boolean => { const s = byIdAll.get(String(r.selection_ref)); return (rootId !== "" && r.root === rootId) || (s !== undefined && ownSelection(s)) }
   const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && (ofRoot(r) || (r.role === SHAPE.OWNER && r.root == null && r.selection_ref == null))) : []
@@ -223,8 +223,8 @@ const make = async (p: Ask): Promise<Response> => {
     }
     const sizeBucket = score.size > 0 ? new Map(remaining.map((r) => [r.id, Math.floor(Math.log2(Math.max(256, JSON.stringify(shownAs(r)).length)))])) : undefined
     fill(remaining, budget, (rs) => [...rs].sort((a, b) => {
-      const sa = score.get(String(a.shape)) ?? 0.5, sb = score.get(String(b.shape)) ?? 0.5
-      if (Math.abs(sb - sa) > 1e-9) return sb - sa
+      const oa = ofRoot(a) ? 1 : 0, ob = ofRoot(b) ? 1 : 0, sa = score.get(String(a.shape)) ?? 0.5, sb = score.get(String(b.shape)) ?? 0.5
+      if (oa !== ob) return ob - oa; if (Math.abs(sb - sa) > 1e-9) return sb - sa
       if (sizeBucket !== undefined) { const d = (sizeBucket.get(a.id) ?? 0) - (sizeBucket.get(b.id) ?? 0); if (d !== 0) return d }
       return (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0)
     }))

@@ -263,6 +263,30 @@ describe("Pass-4 posterior context ranking", () => {
     expect(posteriorCalls).toHaveLength(1)
     expect((lastPrompt!.inputs as Row[]).map((r) => r.id)).toEqual(["w1", "n1"])
   })
+
+  test("[MUST-FAIL] rank_context: true prioritizes episode-owned rows (ofRoot) before unowned shared rows even with lower global posterior", async () => {
+    const root: Row = { shape: "world_changed", id: "w1", seq: 1, what: "q" }
+    const sel: Row = { shape: "selection", id: "sel-1", seq: 100, root: "w1" }
+    const sharedHighPost: Row = { shape: "useful_hint", id: "sh1", seq: 20, pad: "u".repeat(2500) }
+    const ownLowPost: Row = { shape: "noisy_hop", id: "own1", seq: 10, selection_ref: "sel-1", pad: "x".repeat(2500) }
+    storeRows = [root, sel, sharedHighPost, ownLowPost]
+    schemas = [{
+      shape: "shape_schema", id: "s-own-first", target: "answer", description: "answer",
+      inputs: ["world_changed"],
+      context: ["useful_hint", "noisy_hop"],
+      context_budget: 4096,
+      rank_context: true,
+      schema: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
+    }]
+    posteriorHandler = (cells) => Response.json({
+      posts: cells.map((c) => c === "context|answer|useful_hint" ? { alpha: 9, beta: 1 } : { alpha: 1, beta: 9 }),
+    })
+    const res = await callProduce({ input_refs: storeRows.map((r) => r.id) })
+    expect(res.status).toBe(200)
+    const shownIds = (lastPrompt!.inputs as Row[]).map((r) => r.id)
+    expect(shownIds).toContain("own1")
+    expect(shownIds).not.toContain("sh1")
+  })
 })
 
 describe("x-shape-in also support", () => {

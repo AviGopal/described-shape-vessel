@@ -7,4 +7,16 @@ export const ENDPOINT = need("DESCRIBED_ENDPOINT", process.env.DESCRIBED_ENDPOIN
 export const IDENTITY_URL = need("IDENTITY_VESSEL_URL", process.env.IDENTITY_VESSEL_URL)
 export const KEY = need("METABOB_API_KEY", process.env.METABOB_API_KEY)
 export const ROUTE = { REGISTER: "/register", HEARTBEAT: "/heartbeat", HEALTH: "/health", RESOLVE: "/resolve", SERVE: "/v2/impulses/resolve", IDENTITY: "/v1/auth/resolve", AUTH: "ApiKey" } as const
-export const SHAPE = { READ: "record_read", WRITE: "record_write", SUMMARY: "record_summary", POSTERIOR: "posterior", CHANNEL: "channel", SCHEMA: "shape_schema", AUTH: "authentication", DESCRIBED: "described", REQUIRES: "requires", OWNER: "owner" } as const
+export const SHAPE = {
+  READ: "record_read",
+  WRITE: "record_write",
+  SUMMARY: "record_summary",
+  POSTERIOR: "posterior",
+  CHANNEL: "channel",
+  SCHEMA: "shape_schema",
+  AUTH: "authentication",
+  DESCRIBED: "described",
+  REQUIRES: "requires",
+  OWNER: "owner",
+  INTERPOLATE: "interpolate",
+} as const

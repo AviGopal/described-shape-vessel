@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: MIT
 import { authenticate } from "./auth"
-import { check, dropUnshown, matches, nonConstitutionalTargetIn, seqsToIds, shapeIn, shownIn, unseenIn, type SeqResolved, type ShownDropped } from "./check"
+import { check, dropUnshown, matches, seqsToIds, shownIn, unseenIn, type SeqResolved, type ShownDropped } from "./check"
 import { DISCOVERY_URL, KEY, ROUTE, SHAPE, VESSEL_ID } from "./config"
 
 type Row = { id: string; [k: string]: unknown }
 type ChannelCall = { pointer: Record<string, unknown>; input_field: string; output_field: string; producer_field: string }
-type Ask = { shape: string; via_ref: string; input_refs: string[]; selection_ref: string; call_id: string; variant?: string }
+type Ask = {
+  shape: string
+  via_ref: string
+  input_refs: string[]
+  selection_ref: string
+  call_id: string
+  variant?: string
+  allowed_targets?: string[]
+}
 type Entry = { whole?: unknown; latest_by?: unknown; covers?: { shape?: unknown; on?: unknown }; keep?: unknown; join?: { on?: unknown; take?: unknown } }
 type Ending = { stop_reason?: string; output_tokens?: number }
 
@@ -60,7 +68,7 @@ const endingOf = (r: Record<string, unknown>): Ending => {
   return { ...(typeof stop === "string" && stop !== "" ? { stop_reason: stop } : {}), ...(typeof out === "number" ? { output_tokens: out } : {}) }
 }
 const spendOf = (r: Record<string, unknown>, field: string, promptBytes: number) => {
-  const model = field !== "" ? r[field] : undefined, from = r.fallback_from, u = r.usage as { input_tokens?: unknown; cost_usd?: unknown } | undefined
+  const model = typeof r.served_model === "string" && r.served_model !== "" ? r.served_model : (field !== "" ? r[field] : undefined), from = r.fallback_from, u = r.usage as { input_tokens?: unknown; cost_usd?: unknown } | undefined
   const num = (v: unknown): boolean => typeof v === "number" && Number.isFinite(v) && v >= 0
   return { ...endingOf(r), ...(typeof model === "string" && model !== "" ? { model } : {}), ...(typeof from === "string" && from !== "" ? { fallback_from: from } : {}),
     prompt_bytes: promptBytes, ...(num(u?.input_tokens) ? { input_tokens: u!.input_tokens as number } : {}), ...(num(u?.cost_usd) ? { cost_usd: u!.cost_usd as number } : {}) }
@@ -75,13 +83,98 @@ const resolve = async (pointer: object) => {
   const r = await fetch(new URL(ROUTE.RESOLVE, DISCOVERY_URL).href, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `${ROUTE.AUTH} ${KEY}` }, body: JSON.stringify({ pointer }), timeout: false })
   return r.ok ? { ok: true, status: r.status, body: (await r.json()) as unknown, text: "" } : { ok: false, status: r.status, body: null, text: await r.text() }
 }
+let onSchemaChanged: (() => Promise<void>) | undefined
+export const setOnSchemaChanged = (fn: (() => Promise<void>) | undefined): void => { onSchemaChanged = fn }
+
 export const records = async (shape: string, pointer: object) => resolve({ ...pointer, type: shape })
 
+const primaryInputShapeOf = (inputs: unknown): string => {
+  const f = Array.isArray(inputs) ? inputs[0] : inputs
+  return typeof f === "string" ? f : typeof f === "object" && f !== null && typeof (f as { shape?: unknown }).shape === "string" ? String((f as { shape: string }).shape) : ""
+}
+
 const make = async (p: Ask): Promise<Response> => {
-  const sch = await records(SHAPE.READ, { shape: SHAPE.SCHEMA, where: { target: p.shape } })
-  if (!sch.ok) return fail(sch.status, sch.text, unservedOf(sch.text))
-  const want = String(p.variant ?? ""), [schema] = (sch.body as Row[]).filter((r) => String(r.variant ?? "") === want).reverse()
-  if (schema === undefined) return fail(422, `no shape_schema for ${p.shape}${want ? ` variant ${want}` : ""}`)
+  if (p.shape === "activity_template") return fail(422, "activity_template cannot be produced directly; activities enter the pool only from consumed traces")
+  const isInterpolate = p.shape === SHAPE.INTERPOLATE
+  let rawSchema: Row | undefined
+  let activeInterpolateSchemas: Row[] = []
+  let activeByTarget = new Map<string, Row>()
+
+  if (isInterpolate) {
+    const allSch = await records(SHAPE.READ, { shape: SHAPE.SCHEMA })
+    if (!allSch.ok) return fail(allSch.status, allSch.text, unservedOf(allSch.text))
+    const list = (Array.isArray(allSch.body) ? allSch.body : []) as Row[]
+    const latestByKey = new Map<string, Row>()
+    for (const r of [...list].sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))) {
+      latestByKey.set(`${String(r.target ?? "")}|${String(r.variant ?? "")}`, r)
+    }
+    const superseded = new Set<string>()
+    for (const r of latestByKey.values()) {
+      if (r.retired === true) continue
+      for (const sup of [r.supersedes ?? []].flat()) {
+        if (typeof sup === "string" && sup.trim() !== "") superseded.add(sup.trim())
+      }
+    }
+    const inShape = String(p.variant ?? "").trim()
+    const allowedSet = Array.isArray(p.allowed_targets) && p.allowed_targets.length > 0
+      ? new Set(p.allowed_targets.map(String))
+      : undefined
+    activeInterpolateSchemas = [...latestByKey.values()]
+      .filter((r) => {
+        if (r.role !== SHAPE.DESCRIBED || r.retired === true) return false
+        const target = String(r.target ?? "").trim()
+        if (target === "" || superseded.has(target)) return false
+        if (allowedSet !== undefined && !allowedSet.has(target)) return false
+        if (inShape !== "" && primaryInputShapeOf(r.inputs) !== inShape) return false
+        return true
+      })
+      .sort((a, b) => String(a.target).localeCompare(String(b.target)))
+    if (activeInterpolateSchemas.length === 0) {
+      return Response.json({ declined: true, shape: SHAPE.INTERPOLATE, why: "no active target schemas", spend: { prompt_bytes: 0 } })
+    }
+    activeByTarget = new Map(activeInterpolateSchemas.map((s) => [String(s.target), s]))
+    const combinedInputs = inShape !== ""
+      ? [inShape]
+      : [...new Set(activeInterpolateSchemas.flatMap((s) => Array.isArray(s.inputs) ? s.inputs : []))]
+    const combinedContext = activeInterpolateSchemas.flatMap((s) => Array.isArray(s.context) ? s.context : [])
+    rawSchema = {
+      id: `interpolate:${inShape || "any"}`,
+      shape: SHAPE.SCHEMA,
+      role: SHAPE.DESCRIBED,
+      target: SHAPE.INTERPOLATE,
+      description: [
+        "Inspect the shown input impulse(s) against target_schemas.",
+        'Emit {"items": [{"shape": "<target>", ...fields, "uses": [...]}, ...]} containing ONLY the target shapes whose structural condition and literal value are actually present in the input (0 to 8 items; multiple items may share a shape or emit different shapes when multiple apply).',
+        "A compound input asking multiple questions still realizes every target shape whose sub-task entity and literal value appear in the input.",
+        'Emit {"declined": "<short reason>"} when none of target_schemas apply.',
+        "Copy literal values verbatim from the input; never fabricate values absent from the input.",
+        "uses lists each shown row's own top-level id that this relies on.",
+        "Reply with only the JSON object: no prose, no code fence.",
+      ].join(" "),
+      inputs: combinedInputs,
+      context: combinedContext,
+      schema: { type: "object" },
+      keep_share: 0.5,
+      rank_context: true,
+    } as Row
+  } else {
+    const sch = await records(SHAPE.READ, { shape: SHAPE.SCHEMA, where: { target: p.shape } })
+    if (!sch.ok) return fail(sch.status, sch.text, unservedOf(sch.text))
+    const want = String(p.variant ?? "")
+    ;[rawSchema] = (sch.body as Row[]).filter((r) => String(r.variant ?? "") === want).reverse()
+  }
+  const unseeded = rawSchema === undefined
+  const schema: Row = rawSchema ?? ({
+    id: `open:${p.shape}`,
+    shape: SHAPE.SCHEMA,
+    target: p.shape,
+    description: `Produce a valid JSON object for shape "${p.shape}" from the shown episode impulses. Cite row ids used in "uses" when applicable. Reply with only the JSON object.`,
+    inputs: [],
+    context: [{ answers_a_call: true, keep: true }],
+    schema: { type: "object", additionalProperties: true },
+    keep_share: 0.5,
+    rank_context: true,
+  } as Row)
   const chs = await records(SHAPE.READ, { shape: SHAPE.CHANNEL, ids: [p.via_ref] })
   if (!chs.ok) return fail(chs.status, chs.text, unservedOf(chs.text))
   const [channel] = chs.body as Row[]
@@ -92,6 +185,7 @@ const make = async (p: Ask): Promise<Response> => {
   if (!Array.isArray(schema.inputs)) return fail(422, SHAPE.SCHEMA)
 
   const all = ins.body as Row[], wanted = [schema.inputs, schema.context ?? []].flat()
+  const hasCallAnswers = wanted.some((x) => typeof x === "object" && x !== null && (x as { answers_a_call?: unknown }).answers_a_call === true)
   let rootId: string | undefined, rootRowAt: string | undefined, rootRowFound: Row | undefined
   const rootOf = async (): Promise<void> => {
     if (rootId !== undefined) return
@@ -106,9 +200,20 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const elsewhere = (r: Row): boolean => r.root !== undefined && rootId !== undefined && rootId !== "" && r.root !== rootId && !sameGap(String(r.root))
   const ownSelection = (sel: Row): boolean => typeof sel.root === "string" && sel.root !== "" && rootId !== undefined && rootId !== "" && !elsewhere(sel)
+  if (hasCallAnswers) await rootOf()
+  const answersOf = hasCallAnswers ? (() => {
+    const byId = new Map(all.map((r) => [String(r.id), r])), ownSel = (sid: unknown): boolean => { const s = byId.get(String(sid)); return s !== undefined && s.shape === "selection" && (rootId === "" || ownSelection(s)) }
+    const calls = new Set(all.filter((r) => r.shape === "hop" && r.phase === "started" && (r.kind === "call" || r.kind === "run") && ownSel(r.selection_ref) && typeof r.call_id === "string").map((r) => String(r.call_id)))
+    return (r: Record<string, unknown>): boolean => {
+      if (unseeded && rootId !== "" && String(r.id) === rootId) return true
+      if (r.shape !== "hop" && typeof r.call_id === "string" && calls.has(r.call_id)) return true
+      if (r.role === SHAPE.DESCRIBED && r.shape !== "request" && r.shape !== p.shape && (ownSel(r.selection_ref) || (rootId !== "" && r.root === rootId))) return true
+      return false
+    }
+  })() : undefined
 
   let used = all.flatMap((r) => {
-    const e = wanted.find((x) => matches(r, x)) as Entry | undefined
+    const e = wanted.find((x) => matches(r, x, answersOf)) as Entry | undefined
     if (e === undefined) return []
     const on = String(e.join?.on ?? ""), take = [e.join?.take ?? []].flat().map(String).filter((k) => r[k] === undefined)
     const from = on && take.length > 0 ? all.find((x) => x !== r && x.shape === r.shape && x[on] !== undefined && x[on] === r[on]) : undefined
@@ -117,12 +222,12 @@ const make = async (p: Ask): Promise<Response> => {
   const inputs = new Set((schema.inputs as unknown[]).map((e) => typeof e === "object" && e !== null ? String((e as { shape?: unknown }).shape) : String(e)))
   if (used.some((r) => r.root !== undefined || r.gap_id !== undefined)) await rootOf()
   const isInput = (r: Row): boolean => inputs.has(String(r.shape)) && !elsewhere(r)
-  const entryOf = (r: Row): Entry | undefined => wanted.find((x) => matches(r, x)) as Entry | undefined
+  const entryOf = (r: Row): Entry | undefined => wanted.find((x) => matches(r, x, answersOf)) as Entry | undefined
   const left = new Set<string>(), newest = new Map<string, Row>()
   for (const r of [...used].sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))) {
     const by = entryOf(r)?.latest_by
     if (typeof by !== "string") continue
-    const k = `${wanted.findIndex((x) => matches(r, x))}|${inputs.has(String(r.shape)) && elsewhere(r) ? "elsewhere|" : ""}${JSON.stringify(r[by])}`
+    const k = `${wanted.findIndex((x) => matches(r, x, answersOf))}|${inputs.has(String(r.shape)) && elsewhere(r) ? "elsewhere|" : ""}${JSON.stringify(r[by])}`
     if (newest.has(k)) left.add(newest.get(k)!.id)
     newest.set(k, r)
   }
@@ -200,9 +305,9 @@ const make = async (p: Ask): Promise<Response> => {
   const fill = (rs: Row[], cap: number, sort: (rs: Row[]) => Row[] = newestFirst): void => {
     for (const r of sort(rs)) { if (fitted.has(r.id)) continue; const size = JSON.stringify(shownAs(r)).length; if (spent + size <= cap) { spent += size; fitted.add(r.id) } }
   }
-  const listed = (r: Row): number => wanted.findIndex((x) => matches(r, x))
+  const listed = (r: Row): number => wanted.findIndex((x) => matches(r, x, answersOf))
   fill(kept, budget * share, (rs) => newestFirst(rs).sort((a, b) => listed(a) - listed(b)))
-  fill(required, spent + budget * share)
+  fill(required, Math.min(budget, spent + budget * share))
   const naming = newestFirst(used.filter((r) => !isInput(r) && Array.isArray(r.against_refs) && r.against_refs.length > 0)).slice(0, 5)
   fill(naming, budget)
   const named = new Set(naming.filter((r) => fitted.has(r.id)).flatMap((r) => (r.against_refs as unknown[]).map(String)))
@@ -221,11 +326,9 @@ const make = async (p: Ask): Promise<Response> => {
         })
       }
     }
-    const sizeBucket = score.size > 0 ? new Map(remaining.map((r) => [r.id, Math.floor(Math.log2(Math.max(256, JSON.stringify(shownAs(r)).length)))])) : undefined
     fill(remaining, budget, (rs) => [...rs].sort((a, b) => {
       const oa = ofRoot(a) ? 1 : 0, ob = ofRoot(b) ? 1 : 0, sa = score.get(String(a.shape)) ?? 0.5, sb = score.get(String(b.shape)) ?? 0.5
       if (oa !== ob) return ob - oa; if (Math.abs(sb - sa) > 1e-9) return sb - sa
-      if (sizeBucket !== undefined) { const d = (sizeBucket.get(a.id) ?? 0) - (sizeBucket.get(b.id) ?? 0); if (d !== 0) return d }
       return (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0)
     }))
   } else fill(used.filter((x) => !isInput(x)), budget)
@@ -238,7 +341,18 @@ const make = async (p: Ask): Promise<Response> => {
   const read = looked.flatMap((a) => Array.isArray(a) ? a.filter((x): x is Row => typeof x?.id === "string" && typeof x?.shape === "string" && ([x.input_refs].flat().some((id) => inputIds.includes(String(id))) || ownerShown.includes(a))) : [])
   const cited = [...new Set([...seen, ...read].map((r) => r.id))], shown = seen.map(shownAs)
   let text = JSON.stringify({
-    description: schema.description, schema: schema.schema, inputs: shown, reads: looked,
+    description: schema.description,
+    ...(isInterpolate
+      ? {
+          target_schemas: activeInterpolateSchemas.map((s) => ({
+            shape: String(s.target),
+            description: s.description,
+            schema: s.schema,
+          })),
+        }
+      : { schema: schema.schema }),
+    inputs: shown,
+    reads: looked,
     ...(omitted > 0 ? { omitted: `${omitted} older context rows are not shown` } : {}),
     ...(namedNotShown.length > 0 ? { named_not_shown: `rows a shown refusal names that did not fit: ${namedNotShown.join(", ")}` } : {}),
     ...(notShownWhole.length > 0 ? { not_shown_whole: notShownWhole } : {}),
@@ -268,7 +382,103 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const idsOfSeq = new Map<string, Set<string>>()
   for (const r of [...shown, ...read]) if (typeof r.seq === "number" && Number.isInteger(r.seq)) idsOfSeq.set(String(r.seq), (idsOfSeq.get(String(r.seq)) ?? new Set()).add(String(r.id)))
-  body = seqsToIds(schema.schema, body, new Map([...idsOfSeq].filter(([, ids]) => ids.size === 1).map(([seq, ids]) => [seq, [...ids][0]])), resolved) as Record<string, unknown>
+  const seqMap = new Map([...idsOfSeq].filter(([, ids]) => ids.size === 1).map(([seq, ids]) => [seq, [...ids][0]]))
+  const stripEmpty = (obj: Record<string, unknown>): Record<string, unknown> => {
+    for (const [k, v] of Object.entries(obj)) if (k !== "uses" && (v === "" || v === null)) delete obj[k]
+    return obj
+  }
+  const hasPayloadKeys = (obj: Record<string, unknown>): boolean => Object.keys(obj).some((k) => k !== "uses")
+  const zeroSpend = {
+    ...spend,
+    ...(spend.input_tokens !== undefined ? { input_tokens: 0 } : {}),
+    ...(spend.output_tokens !== undefined ? { output_tokens: 0 } : {}),
+    ...(spend.cost_usd !== undefined ? { cost_usd: 0 } : {}),
+    prompt_bytes: 0,
+  }
+  if (isInterpolate) {
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      return refused("interpolate output must be a JSON object")
+    }
+    if (typeof body.declined === "string" && body.declined.trim() !== "") {
+      return Response.json({ declined: true, shape: SHAPE.INTERPOLATE, why: body.declined.trim(), spend })
+    }
+    if (!Array.isArray(body.items) || body.items.length === 0) {
+      return Response.json({ declined: true, shape: SHAPE.INTERPOLATE, why: "empty items", spend })
+    }
+    const shownIds = new Set(cited)
+    const validated: Array<{ shape: string; schemaId: string; payload: Record<string, unknown> }> = []
+    for (const raw of body.items.slice(0, 8)) {
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue
+      const obj = { ...(raw as Record<string, unknown>) }
+      const itemShape = typeof obj.shape === "string" ? obj.shape.trim() : ""
+      const targetSchema = activeByTarget.get(itemShape)
+      if (!targetSchema) {
+        return refused(`unknown target shape ${JSON.stringify(itemShape)}`)
+      }
+      delete obj.shape
+      let cur = stripEmpty(obj)
+      if (!hasPayloadKeys(cur)) continue
+      cur = seqsToIds(targetSchema.schema, cur, seqMap, resolved) as Record<string, unknown>
+      const unshown = unseenIn(targetSchema.schema, cur, shownIds, "", true)
+      if (unshown.length > 0) {
+        const carried = embeddedRows([...shown, ...read])
+        const asked = [...new Set(unshown.map((u) => u.value).filter((id) => carried.has(id)))]
+        if (asked.length > 0) {
+          const held = await records(SHAPE.READ, { ids: asked })
+          for (const r of (held.ok && Array.isArray(held.body) ? (held.body as Row[]) : [])) {
+            const e = carried.get(String(r.id))
+            if (e && e.shape === r.shape && e.seq === r.seq && e.writer === r.writer && e.role === r.role) shownIds.add(String(r.id))
+          }
+        }
+      }
+      cur = stripEmpty(dropUnshown(targetSchema.schema, cur, shownIds, dropped) as Record<string, unknown>)
+      if (!hasPayloadKeys(cur)) continue
+      const checked = check(targetSchema.schema as object, cur)
+      if (!checked.ok) return refused(`${itemShape}: ${checked.errors}`)
+      const unseen = shownIn(targetSchema.schema, cur, shownIds)
+      if (unseen.length > 0) {
+        const returned = looked.flatMap((a) => Array.isArray(a) ? a.filter((x): x is Row => typeof x?.id === "string") : [])
+        return refused(unseen.join("; ").slice(0, 1000), contextGapOf(unseenIn(targetSchema.schema, cur, shownIds).map((u) => u.value), [...shown, ...returned], [...all, ...returned]))
+      }
+      validated.push({ shape: itemShape, schemaId: String(targetSchema.id), payload: cur })
+    }
+    if (validated.length === 0) {
+      return Response.json({ declined: true, shape: SHAPE.INTERPOLATE, why: "empty items", spend })
+    }
+    const shownSeqs = used.filter((r) => fitted.has(r.id) && typeof r.seq === "number").map((r) => Number(r.seq))
+    await rootOf()
+    const producer = String(typeof last.result.served_model === "string" && last.result.served_model !== "" ? last.result.served_model : last.result[last.field])
+    const written: unknown[] = []
+    for (let idx = 0; idx < validated.length; idx++) {
+      const item = validated[idx]!
+      const { context_omitted: _o, oldest_shown_seq: _s, root: _r, seq_resolved: _q, shown_dropped: _d, spend: _p, ...said } = item.payload
+      const row = {
+        ...said,
+        shape: item.shape,
+        schema_ref: item.schemaId,
+        input_refs: cited,
+        context_omitted: omitted,
+        ...seqResolvedOf(),
+        ...shownDroppedOf(),
+        ...(rootId ? { root: rootId } : {}),
+        ...(shownSeqs.length > 0 ? { oldest_shown_seq: Math.min(...shownSeqs) } : {}),
+        selection_ref: p.selection_ref,
+        call_id: p.call_id,
+        producer,
+        spend: idx === 0 ? spend : zeroSpend,
+      }
+      const w = await records(SHAPE.WRITE, { row, writer: VESSEL_ID, role: SHAPE.DESCRIBED })
+      if (!w.ok) return fail(w.status, w.text, unservedOf(w.text))
+      written.push(w.body)
+    }
+    return written.length === 1 ? Response.json(written[0]) : Response.json({ items: written, id: (written[0] as Row | undefined)?.id, spend })
+  }
+  if (rawSchema?.role === SHAPE.DESCRIBED && typeof body === "object" && body !== null && !Array.isArray(body)) {
+    if (typeof body.declined === "string" && body.declined.trim() !== "") {
+      return Response.json({ declined: true, shape: p.shape, why: body.declined.trim(), spend })
+    }
+  }
+  body = seqsToIds(schema.schema, body, seqMap, resolved) as Record<string, unknown>
 
   const shownIds = new Set(cited), unshown = unseenIn(schema.schema, body, shownIds, "", true)
   if (unshown.length > 0) {
@@ -282,16 +492,20 @@ const make = async (p: Ask): Promise<Response> => {
     }
   }
   body = dropUnshown(schema.schema, body, shownIds, dropped) as Record<string, unknown>
+  if (rawSchema?.role === SHAPE.DESCRIBED && typeof body === "object" && body !== null && !Array.isArray(body)) {
+    stripEmpty(body)
+    if (!hasPayloadKeys(body)) {
+      return Response.json({ declined: true, shape: p.shape, why: "empty projection", spend })
+    }
+  }
+  if (p.shape === SHAPE.SCHEMA && (schema.schema as Record<string, unknown>)?.["x-non-constitutional-target"] === true && typeof body.schema === "object" && body.schema !== null && !Array.isArray(body.schema)) {
+    const sub = body.schema as Record<string, unknown>
+    if (typeof sub.properties === "object" && sub.properties !== null && !Array.isArray(sub.properties) && !Object.hasOwn(sub.properties, "uses")) {
+      (sub.properties as Record<string, unknown>).uses = { type: "array", items: { type: "string", "x-shown": "drop" } }
+    }
+  }
   const checked = check(schema.schema as object, body)
   if (!checked.ok) return refused(checked.errors)
-  const extraReserved = new Set<string>()
-  for (const r of [...all, ...read]) if (r.shape === SHAPE.SCHEMA && r.role === "owner" && typeof r.target === "string") extraReserved.add(r.target)
-  for (const a of answered) {
-    const ans = a.answer as { shape_answers?: unknown; content?: { shape_answers?: unknown } } | undefined
-    const sa = (ans?.shape_answers ?? ans?.content?.shape_answers) as Record<string, unknown> | undefined
-    if (sa && typeof sa === "object") for (const v of Object.values(sa)) if (typeof v === "string") extraReserved.add(v)
-  }
-  for (const errs of [shapeIn(schema.schema, body, answered), nonConstitutionalTargetIn(schema.schema, body, extraReserved)]) if (errs.length > 0) return refused(errs.join("; ").slice(0, 1000))
   const unseen = shownIn(schema.schema, body, shownIds)
   if (unseen.length > 0) {
     const returned = looked.flatMap((a) => Array.isArray(a) ? a.filter((x): x is Row => typeof x?.id === "string") : [])
@@ -303,9 +517,10 @@ const make = async (p: Ask): Promise<Response> => {
   const row = {
     ...said, shape: p.shape, input_refs: cited, context_omitted: omitted, ...seqResolvedOf(), ...shownDroppedOf(),
     ...(rootId ? { root: rootId } : {}), ...(shownSeqs.length > 0 ? { oldest_shown_seq: Math.min(...shownSeqs) } : {}),
-    selection_ref: p.selection_ref, call_id: p.call_id, producer: String(last.result[last.field]), spend,
+    selection_ref: p.selection_ref, call_id: p.call_id, producer: String(typeof last.result.served_model === "string" && last.result.served_model !== "" ? last.result.served_model : last.result[last.field]), spend,
   }
   const w = await records(SHAPE.WRITE, { row, writer: VESSEL_ID, role: SHAPE.DESCRIBED })
+  if (w.ok && p.shape === SHAPE.SCHEMA && onSchemaChanged !== undefined) await onSchemaChanged().catch(() => undefined)
   return w.ok ? Response.json(w.body) : fail(w.status, w.text, unservedOf(w.text))
 }
 

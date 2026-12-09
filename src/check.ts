@@ -2,31 +2,6 @@
 import Ajv from "ajv"
 
 const ajv = new Ajv({ strict: false })
-const asRecord = (v: unknown): Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : {}
-
-type ShapeIn = { read: string; keys_of: string; also?: string[] }
-export const shapeIn = (schema: unknown, body: unknown, reads: Array<{ type: string; answer: unknown }>, at = ""): string[] => {
-  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return []
-  const s = schema as { "x-shape-in"?: ShapeIn; properties?: Record<string, unknown>; items?: unknown }
-  const bad: string[] = []
-  const rule = s["x-shape-in"]
-  if (rule && typeof body === "string") {
-    const keys = String(rule.keys_of).split(".").reduce<unknown>(
-      (v, k) => (typeof v === "object" && v !== null ? (v as Record<string, unknown>)[k] : undefined),
-      reads.find((r) => r.type === rule.read)?.answer)
-    const inKeys = typeof keys === "object" && keys !== null && !Array.isArray(keys) && Object.hasOwn(keys, body)
-    const inAlso = Array.isArray(rule.also) && rule.also.includes(body)
-    if (!inKeys && !inAlso) bad.push(`${at || "/"} ${JSON.stringify(body)} is not in ${rule.read}.${rule.keys_of}`)
-  }
-  if (s.properties && typeof body === "object" && body !== null && !Array.isArray(body)) {
-    for (const [k, sub] of Object.entries(s.properties)) {
-      if (k in body) bad.push(...shapeIn(sub, (body as Record<string, unknown>)[k], reads, `${at}/${k}`))
-    }
-  }
-  if (s.items && Array.isArray(body)) body.forEach((v, i) => bad.push(...shapeIn(s.items, v, reads, `${at}/${i}`)))
-  return bad
-}
 
 export const unseenIn = (schema: unknown, body: unknown, ids: Set<string>, at = "", dropping = false): Array<{ at: string; value: string }> => {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return []
@@ -98,48 +73,68 @@ export const dropUnshown = (schema: unknown, body: unknown, ids: Set<string>, dr
   return out === GONE ? undefined : out
 }
 
-export const matches = (r: Record<string, unknown>, e: unknown): boolean => {
+export const matches = (r: Record<string, unknown>, e: unknown, answersOf?: (r: Record<string, unknown>) => boolean): boolean => {
   if (typeof e === "string") return String(r.shape) === e
   if (typeof e !== "object" || e === null) return false
-  const { shape, where } = e as { shape?: unknown; where?: Record<string, unknown> }
-  return String(r.shape) === String(shape) && Object.entries(where ?? {}).every(([k, v]) =>
+  const { shape, where, answers_a_call } = e as { shape?: unknown; where?: Record<string, unknown>; answers_a_call?: unknown }
+  const okShape = answers_a_call === true ? answersOf?.(r) === true : String(r.shape) === String(shape)
+  return okShape && Object.entries(where ?? {}).every(([k, v]) =>
     v === null ? (r[k] === undefined || r[k] === null) : Array.isArray(v) ? v.includes(r[k]) : r[k] === v)
 }
 
+const CONSTITUTIONAL_TARGETS = new Set([
+  "answer", "due", "request", "world_changed", "request_acts", "owner_seeded",
+  "outcome", "activity_template", "gap", "gapObservation", "gap_observation",
+  "stability", "person_wait", "ask_state", "authentication", "failure", "hop",
+  "posterior", "record_lapsed", "record_read", "record_summary", "record_wait",
+  "record_wait_exact", "record_write", "selection", "channel", "shape_schema",
+  "shape_description", "arm", "prior", "requires", "credits", "repository",
+  "rhythm", "failure_rule", "infra_window", "hold_fact", "wait_bound",
+  "stall_rule", "suite_bound", "land_verdict", "interpolate",
+])
+const SCALAR_TYPES = new Set(["string", "number", "integer", "boolean"])
+const TARGET_RE = /^[a-z][a-z0-9_]{2,63}$/
+const FIELD_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/
+
 export const check = (schema: object, body: unknown): { ok: boolean; errors: string } => {
   const validate = ajv.compile(schema)
-  return validate(body) ? { ok: true, errors: "" } : { ok: false, errors: ajv.errorsText(validate.errors) }
-}
-
-const NON_CONSTITUTIONAL_FORBIDDEN = new Set([
-  "answer", "due", "request", "world_changed", "owner_seeded",
-  "outcome", "activity_template", "gap", "gapObservation", "stability", "person_wait", "ask_state",
-  "authentication", "failure", "hop", "posterior", "record_lapsed", "record_read",
-  "record_summary", "record_wait", "record_wait_exact", "record_write", "selection",
-  "channel", "shape_schema", "shape_description", "arm", "prior", "requires", "credits",
-  "repository", "rhythm", "failure_rule", "infra_window", "hold_fact", "wait_bound",
-])
-
-export const nonConstitutionalTargetIn = (schema: unknown, body: unknown, extraReserved?: ReadonlySet<string>): string[] => {
-  if (typeof schema !== "object" || schema === null || Array.isArray(schema) || (schema as Record<string, unknown>)["x-non-constitutional-target"] !== true) return []
-  const b = asRecord(body)
-  const bad: string[] = []
-  const target = typeof b.target === "string" ? b.target.trim() : ""
-  if (target === "" || NON_CONSTITUTIONAL_FORBIDDEN.has(target) || extraReserved?.has(target) === true) {
-    bad.push(`/target ${JSON.stringify(b.target ?? null)} is a constitutional shape reserved for owner schemas`)
-  }
-  if (b.ask === true || [b.inputs ?? []].flat().some((e) => typeof e === "object" && e !== null && (e as { ask?: unknown }).ask === true)) {
-    bad.push("/inputs open shape_schema may not declare ask: true")
-  }
-  if (typeof b.schema !== "object" || b.schema === null || Array.isArray(b.schema)) {
-    bad.push("/schema must be a JSON Schema object")
-  } else {
-    try {
-      if (!ajv.validateSchema(b.schema as object)) bad.push(`/schema invalid JSON Schema: ${ajv.errorsText(ajv.errors)}`)
-      else ajv.compile(b.schema as object)
-    } catch (e) {
-      bad.push(`/schema invalid JSON Schema: ${String((e as Error)?.message ?? e)}`)
+  if (!validate(body)) return { ok: false, errors: ajv.errorsText(validate.errors) }
+  if ((schema as Record<string, unknown>)["x-non-constitutional-target"] === true && typeof body === "object" && body !== null && !Array.isArray(body)) {
+    const b = body as Record<string, unknown>
+    const tgt = typeof b.target === "string" ? b.target.trim() : ""
+    if (!TARGET_RE.test(tgt) || CONSTITUTIONAL_TARGETS.has(tgt)) return { ok: false, errors: `target ${JSON.stringify(b.target)} must be a non-constitutional snake_case identifier` }
+    if (b.ask === true) return { ok: false, errors: "shape_schema must not declare ask: true" }
+    const ins = Array.isArray(b.inputs) ? b.inputs : []
+    if (ins.length === 0 || ins.some((e) => typeof e === "string" ? e.trim() === "" : !(typeof e === "object" && e !== null && typeof (e as { shape?: unknown }).shape === "string" && String((e as { shape: string }).shape).trim() !== "" && (e as { ask?: unknown }).ask !== true))) {
+      return { ok: false, errors: "inputs must list non-empty input shape names and never set ask: true" }
     }
+    const sub = b.schema as Record<string, unknown> | undefined
+    if (typeof sub !== "object" || sub === null || Array.isArray(sub) || sub.type !== "object") return { ok: false, errors: "schema must be a JSON Schema object with type: \"object\"" }
+    const props = sub.properties as Record<string, unknown> | undefined
+    if (typeof props !== "object" || props === null || Array.isArray(props)) return { ok: false, errors: "schema.properties must be an object with at least one extracted scalar property" }
+    const dataKeys = Object.keys(props).filter((k) => k !== "uses")
+    if (dataKeys.length === 0) return { ok: false, errors: "schema.properties must define at least one non-uses extracted property" }
+    for (const k of dataKeys) {
+      if (!FIELD_KEY_RE.test(k)) return { ok: false, errors: `property key ${JSON.stringify(k)} must match /^[A-Za-z_][A-Za-z0-9_-]*$/` }
+      const p = props[k] as { type?: unknown } | null | undefined
+      if (typeof p !== "object" || p === null || typeof p.type !== "string" || !SCALAR_TYPES.has(p.type)) {
+        return { ok: false, errors: `property ${JSON.stringify(k)} must be a flat scalar (string|number|integer|boolean)` }
+      }
+    }
+    if (Array.isArray(sub.required) && sub.required.some((k) => k !== "uses")) {
+      return { ok: false, errors: "projection schema properties must all be optional (do not list extracted fields in schema.required) so absent fields are omitted" }
+    }
+    if (b.supersedes !== undefined) {
+      const supList = typeof b.supersedes === "string"
+        ? [b.supersedes]
+        : Array.isArray(b.supersedes) && b.supersedes.length > 0 && b.supersedes.every((x) => typeof x === "string")
+          ? (b.supersedes as string[])
+          : null
+      if (supList === null || supList.some((x) => !TARGET_RE.test(x.trim()) || CONSTITUTIONAL_TARGETS.has(x.trim()))) {
+        return { ok: false, errors: "supersedes must be a non-constitutional snake_case target name or non-empty array of target names" }
+      }
+    }
+    try { ajv.compile(sub) } catch (e) { return { ok: false, errors: `invalid JSON Schema in schema: ${String(e)}` } }
   }
-  return bad
+  return { ok: true, errors: "" }
 }

@@ -210,7 +210,9 @@ describe("described-shape vessel", () => {
     expect(plain.status).toBe(200)
     expect(plain.prompt).toContain("the answer")
     expect(plain.prompt).not.toContain("made from a gap") // the newer gap row is not the plain variant
-    expect(unknown.status).toBe(422)
+    expect(unknown.status).toBe(200)
+    const refusedTpl = await produce(NODE_KEY, { shape: "activity_template", type: "activity_template" })
+    expect(refusedTpl.status).toBe(422)
   })
 
   test("[MUST-FAIL] context rows past the budget are left out, oldest first; the inputs stay whole and the row cites what was shown", async () => {
@@ -902,40 +904,6 @@ describe("described-shape vessel", () => {
     expect((await sinceRun(null)).reads.find((p) => p.shape === "failure")?.after_seq).toBe(0)
     const down = await sinceRun(5, true)
     expect([down.status, JSON.stringify(down.body).includes("after_seq: the newest retrospective could not be counted"), down.llm]).toEqual([502, true, false])
-  })
-
-  test("[MUST-FAIL] a value the schema says names a served shape is refused when it is not one, and kept when it is", async () => {
-    const keep = { schema: (SCHEMA as any).schema }
-    ;(SCHEMA as any).reads = [{ type: "shapeDescriptions", declared: true }]
-    ;(SCHEMA as any).schema = {
-      type: "object", required: ["calls"],
-      properties: { calls: { type: "array", items: { type: "object", required: ["shape"], properties: {
-        shape: { type: "string", "x-shape-in": { read: "shapeDescriptions", keys_of: "content.shape_descriptions" } },
-      } } } },
-    }
-    const writes = () => discovery.seen.filter((c) => c.path === "/resolve" && (c.body as any)?.pointer?.type === "record_write").length
-    const before = writes()
-    llmContent = JSON.stringify({ calls: [{ shape: "fs_read" }, { shape: "wait-for" }] })
-    const kind = await produce(NODE_KEY)
-    llmContent = JSON.stringify({ calls: [{ shape: "hop" }] })
-    const written = await produce(NODE_KEY)
-    const refusedWrites = writes() - before
-    llmContent = JSON.stringify({ calls: [{ shape: "constructor" }, { shape: "__proto__" }] })
-    const inherited = await produce(NODE_KEY)
-    llmContent = JSON.stringify({ calls: [{ shape: "fs_read" }] })
-    const served = await produce(NODE_KEY)
-    ;(SCHEMA as any).schema = keep.schema
-    delete (SCHEMA as any).reads
-    llmContent = JSON.stringify({ text: "hi" })
-    expect(kind.status).toBe(422)
-    expect(kind.body.failure.body).toContain('"wait-for"')
-    expect(kind.body.failure.body).not.toContain('"fs_read"')
-    expect(written.status).toBe(422) // a shape described as written, not served, is not one to call
-    expect(written.body.failure.body).toContain('"hop"')
-    expect(refusedWrites).toBe(0)
-    expect(inherited.status).toBe(422) // a name every object inherits is not a key the read returned
-    for (const r of [kind, written, inherited]) expect(r.body.failure.refused).toBe("schema")
-    expect(served.status).toBe(200)
   })
 
   test("[MUST-FAIL] an oversized row is shown cut and marked, so it cannot push the prompt past the model's ceiling", async () => {
@@ -1698,19 +1666,6 @@ describe("what each produce cost and who answered it: kept as spend, and never s
     OBJECT_READ = { rows: [] }
     delete (SCHEMA as any).reads
     expect([r.status, r.prompt.includes("a row inside an object"), r.prompt.includes('"o2"'), r.prompt.includes("model-elsewhere"), r.prompt.includes('"spend"')]).toEqual([200, true, true, false, false])
-  })
-  test("[MUST-FAIL] a key only in a read answer's spend is not among the keys it answered (x-shape-in)", async () => {
-    const [schema, content] = [SCHEMA.schema, llmContent]
-    ;(SCHEMA as any).schema = { type: "object", required: ["text", "by"], properties: { text: { type: "string" }, by: { type: "string", "x-shape-in": { read: "rows_in_object", keys_of: "spend" } } } }
-    ;(SCHEMA as any).reads = [{ type: "rows_in_object" }]
-    OBJECT_READ = { served: { fs_read: "x" }, spend: { "model-elsewhere": 1 } }
-    llmContent = JSON.stringify({ text: "t", by: "model-elsewhere" })
-    const r = await produce(NODE_KEY)
-    OBJECT_READ = { rows: [] }
-    delete (SCHEMA as any).reads
-    ;(SCHEMA as any).schema = schema
-    llmContent = content
-    expect(r.status).toBe(422)
   })
   test("a spend that is not an object is a tool's own value, shown as it was (a guard)", async () => {
     const hop = { shape: "hop", id: "sp-h3", seq: 9003, output: { spend: "a tool's own word", none: { spend: null } } }

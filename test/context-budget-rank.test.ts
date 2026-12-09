@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Wave 3 tests for configurable context_budget, Pass-4 posterior context ranking, and x-shape-in `also`.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
-import { shapeIn } from "../src/check"
 import { type Fake, fake, freePort, healthy, run, until } from "./harness"
 
 const NODE_KEY = "node-key-wave3-test"
@@ -286,64 +285,5 @@ describe("Pass-4 posterior context ranking", () => {
     const shownIds = (lastPrompt!.inputs as Row[]).map((r) => r.id)
     expect(shownIds).toContain("own1")
     expect(shownIds).not.toContain("sh1")
-  })
-})
-
-describe("x-shape-in also support", () => {
-  test("[MUST-FAIL] shapeIn with also: ['activity_template'] accepts 'activity_template' and read keys while rejecting unlisted strings", () => {
-    const schema = {
-      type: "object",
-      properties: {
-        shape: {
-          type: "string",
-          "x-shape-in": { read: "shapeDescriptions", keys_of: "content.shape_descriptions", also: ["activity_template"] },
-        },
-      },
-    }
-    const reads = [{ type: "shapeDescriptions", answer: { content: { shape_descriptions: { fs_read: "reads a file" } } } }]
-
-    expect(shapeIn(schema, { shape: "fs_read" }, reads)).toEqual([])
-    expect(shapeIn(schema, { shape: "activity_template" }, reads)).toEqual([])
-    expect(shapeIn(schema, { shape: "not_a_shape" }, reads)).toHaveLength(1)
-
-    // Without `also`, activity_template is rejected as before.
-    const withoutAlso = {
-      type: "object",
-      properties: {
-        shape: { type: "string", "x-shape-in": { read: "shapeDescriptions", keys_of: "content.shape_descriptions" } },
-      },
-    }
-    expect(shapeIn(withoutAlso, { shape: "activity_template" }, reads)).toHaveLength(1)
-  })
-
-  test("[MUST-FAIL] produce accepts 'activity_template' under x-shape-in with also and refuses unlisted strings", async () => {
-    const root: Row = { shape: "world_changed", id: "w1", seq: 1, what: "q" }
-    const sel: Row = { shape: "selection", id: "sel-1", seq: 100, root: "w1" }
-    storeRows = [root, sel]
-    schemas = [{
-      shape: "shape_schema", id: "s-also", target: "answer", description: "answer",
-      inputs: ["world_changed"],
-      reads: [{ type: "shapeDescriptions" }],
-      schema: {
-        type: "object",
-        required: ["target_shape"],
-        properties: {
-          target_shape: {
-            type: "string",
-            "x-shape-in": { read: "shapeDescriptions", keys_of: "content.shape_descriptions", also: ["activity_template"] },
-          },
-        },
-      },
-    }]
-
-    llmContent = JSON.stringify({ target_shape: "activity_template" })
-    const rOk = await callProduce({ input_refs: ["w1", "sel-1"] })
-    expect(rOk.status).toBe(200)
-    expect(rOk.body.target_shape).toBe("activity_template")
-
-    llmContent = JSON.stringify({ target_shape: "invented_shape" })
-    const rBad = await callProduce({ input_refs: ["w1", "sel-1"] })
-    expect(rBad.status).toBe(422)
-    expect(rBad.body.failure.refused).toBe("schema")
   })
 })

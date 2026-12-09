@@ -1,54 +1,50 @@
 // SPDX-License-Identifier: MIT
 import { describe, expect, test } from "bun:test"
-import { check, shapeIn } from "../src/check"
+import { check } from "../src/check"
 
-describe("A4 ephemeral Floor request.calls validation", () => {
+describe("Single-pointer request & supersedes shape_schema validation", () => {
   const requestSchema = {
     type: "object",
+    anyOf: [{ required: ["pointer"] }, { required: ["none"] }],
     properties: {
-      pointer: { type: "object" },
-      calls: {
-        type: "array",
-        minItems: 1,
-        maxItems: 6,
-        items: {
-          type: "object",
-          required: ["shape", "pointer"],
-          properties: {
-            shape: { type: "string", "x-shape-in": { read: "shapeDescriptions", keys_of: "shape_inputs" } },
-            pointer: { type: "object" },
-          },
-        },
+      pointer: {
+        type: "object",
+        required: ["type"],
+        properties: { type: { type: "string", minLength: 1 } },
+        additionalProperties: true,
       },
+      none: { type: "string", minLength: 1 },
       uses: { type: "array", items: { type: "string" } },
     },
   }
-  const reads = [{
-    type: "shapeDescriptions",
-    answer: { shape_inputs: { fs_read: {}, fs_edit: {}, git_commit: {}, git_diff: {} } },
-  }]
 
-  test("[MUST-FAIL] accepts served multi-step request.calls with placeholder dataflow and rejects unserved step shapes", () => {
-    const valid = {
-      calls: [
-        { shape: "fs_edit", pointer: { path: "/walk-trees/lt-1/src/a.ts", old_string: "a", new_string: "b" } },
-        { shape: "git_commit", pointer: { cwd: "{{ calls.0.output.cwd }}", message: "fix" } },
-        { shape: "git_diff", pointer: { cwd: "{{ calls.1.output.cwd }}" } },
-      ],
-      uses: ["row-1"],
-    }
-    expect(check(requestSchema, valid).ok).toBe(true)
-    expect(shapeIn(requestSchema, valid, reads)).toEqual([])
+  test("[MUST-FAIL] accepts single atomic pointer or none and rejects multi-step calls without pointer", () => {
+    expect(check(requestSchema, { pointer: { type: "fs_read", path: "/a" }, uses: ["row-1"] }).ok).toBe(true)
+    expect(check(requestSchema, { none: "already observed", uses: ["row-1"] }).ok).toBe(true)
+    expect(check(requestSchema, { calls: [{ shape: "fs_read", pointer: { path: "/a" } }] }).ok).toBe(false)
+  })
 
-    const unserved = {
-      calls: [
-        { shape: "fs_edit", pointer: { path: "/walk-trees/lt-1/src/a.ts", old_string: "a", new_string: "b" } },
-        { shape: "invented_tool", pointer: {} },
-      ],
+  test("[MUST-FAIL] validates optional supersedes on x-non-constitutional-target schemas", () => {
+    const meta = {
+      type: "object",
+      "x-non-constitutional-target": true,
+      required: ["target", "description", "schema", "inputs"],
+      properties: {
+        target: { type: "string" },
+        description: { type: "string" },
+        schema: { type: "object" },
+        inputs: { type: "array", minItems: 1 },
+        supersedes: { type: "string" },
+      },
     }
-    expect(check(requestSchema, unserved).ok).toBe(true)
-    const errs = shapeIn(requestSchema, unserved, reads)
-    expect(errs.length).toBe(1)
-    expect(errs[0]).toContain("invented_tool")
+    const base = {
+      target: "narrow_target",
+      description: "Extract narrower coordinate",
+      inputs: ["world_changed"],
+      schema: { type: "object", properties: { coord: { type: "string", minLength: 1 } } },
+    }
+    expect(check(meta, { ...base, supersedes: "broad_target" }).ok).toBe(true)
+    expect(check(meta, { ...base, supersedes: "request" }).ok).toBe(false)
+    expect(check(meta, { ...base, target: "interpolate" }).ok).toBe(false)
   })
 })

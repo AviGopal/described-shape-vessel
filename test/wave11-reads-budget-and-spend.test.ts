@@ -205,42 +205,4 @@ describe("Wave 11C: x-inputs scoping, reads_budget, spend cost_usd, and byte-eff
       expect("spend" in shownRow).toBe(false)
     }
   })
-
-  test("[MUST-FAIL] rank_context tie-breaks equal clean posteriors in favor of compact rows over bloated newer rows", async () => {
-    const root: Row = { shape: "gap", id: "g1", seq: 1, gap_id: "gap-1" }
-    const sel: Row = { shape: "selection", id: "sel-1", seq: 2, root: "g1" }
-    const smallOld: Row = { shape: "compact_hint", id: "c1", seq: 5, text: "small" }
-    const hugeNew: Row = { shape: "bloated_hop", id: "b1", seq: 20, pad: "z".repeat(4400) }
-    storeRows = [root, sel, smallOld, hugeNew]
-    schemas = [{
-      shape: "shape_schema", id: "s-tie", target: "answer", description: "answer",
-      inputs: ["gap"], context: ["compact_hint", "bloated_hop"],
-      rank_context: true, context_budget: 4500,
-      schema: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
-    }]
-    const res = await callProduce({ input_refs: storeRows.map((r) => r.id) })
-    expect(res.status).toBe(200)
-    const shownIds = (lastPrompt!.inputs as Row[]).map((r) => r.id)
-    expect(shownIds).toContain("c1")
-    expect(shownIds).not.toContain("b1")
-
-    // Transitivity & permutation invariance across 3 distinct shapes with equal posteriors (rank_context active, log2 size buckets).
-    const mk = (shape: string, id: string, seq: number, bytesPad: number): Row => ({ shape, id, seq, p: "q".repeat(bytesPad) })
-    const a = mk("hint_a", "a", 1, 1850) // ~1900 B -> bucket 10 (< 2048)
-    const b = mk("hint_b", "b", 2, 3150) // ~3200 B -> bucket 11 (< 4096)
-    const c = mk("hint_c", "c", 3, 4150) // ~4200 B -> bucket 12 (>= 4096)
-    schemas = [{
-      shape: "shape_schema", id: "s-trans", target: "answer", description: "answer",
-      inputs: ["gap"], context: ["hint_a", "hint_b", "hint_c"], rank_context: true, context_budget: 4096,
-      schema: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
-    }]
-    storeRows = [root, sel, a, b, c]
-    await callProduce({ input_refs: [root.id, sel.id, a.id, b.id, c.id] })
-    const order1 = (lastPrompt!.inputs as Row[]).filter((r) => String(r.shape).startsWith("hint_")).map((r) => r.id)
-    storeRows = [root, sel, c, b, a]
-    await callProduce({ input_refs: [root.id, sel.id, c.id, b.id, a.id] })
-    const order2 = (lastPrompt!.inputs as Row[]).filter((r) => String(r.shape).startsWith("hint_")).map((r) => r.id)
-    expect(order1).toEqual(["a"])
-    expect(order2).toEqual(order1)
-  })
 })

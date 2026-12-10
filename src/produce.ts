@@ -79,12 +79,13 @@ const journalRefused = (shape: string, why: string, end: Ending, promptBytes: nu
   console.error(`[described] produce ${shape} refused 422 (${why}): stop_reason ${end.stop_reason ?? "unknown"}, output_tokens ${end.output_tokens ?? "unknown"}, prompt ${promptBytes} bytes`)
 const FENCE = /```[^\n`]*\n?([\s\S]*?)```/g
 const unfenced = (t: string): string => { const b = [...t.matchAll(FENCE)]; return b.length === 1 ? b[0][1] : t }
-const resolve = async (pointer: object) => {
-  const r = await fetch(new URL(ROUTE.RESOLVE, DISCOVERY_URL).href, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `${ROUTE.AUTH} ${KEY}` }, body: JSON.stringify({ pointer }), timeout: false })
-  return r.ok ? { ok: true, status: r.status, body: (await r.json()) as unknown, text: "" } : { ok: false, status: r.status, body: null, text: await r.text() }
-}
-let onSchemaChanged: (() => Promise<void>) | undefined
+let resolveMs = 330_000, onSchemaChanged: (() => Promise<void>) | undefined
+export const setResolveMs = (ms: number): void => { resolveMs = ms }
 export const setOnSchemaChanged = (fn: (() => Promise<void>) | undefined): void => { onSchemaChanged = fn }
+const resolve = async (pointer: object) => {
+  try { const r = await fetch(new URL(ROUTE.RESOLVE, DISCOVERY_URL).href, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `${ROUTE.AUTH} ${KEY}` }, body: JSON.stringify({ pointer }), signal: AbortSignal.timeout(resolveMs), timeout: false }); return r.ok ? { ok: true, status: r.status, body: (await r.json()) as unknown, text: "" } : { ok: false, status: r.status, body: null, text: await r.text() } }
+  catch (e) { return { ok: false, status: 504, body: null, text: JSON.stringify({ error: String(e), unserved: (pointer as { type?: unknown }).type }) } }
+}
 
 export const records = async (shape: string, pointer: object) => resolve({ ...pointer, type: shape })
 
@@ -105,30 +106,22 @@ const make = async (p: Ask): Promise<Response> => {
     if (!allSch.ok) return fail(allSch.status, allSch.text, unservedOf(allSch.text))
     const list = (Array.isArray(allSch.body) ? allSch.body : []) as Row[]
     const latestByKey = new Map<string, Row>()
-    for (const r of [...list].sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))) {
-      latestByKey.set(`${String(r.target ?? "")}|${String(r.variant ?? "")}`, r)
-    }
+    for (const r of [...list].sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))) latestByKey.set(`${String(r.target ?? "")}|${String(r.variant ?? "")}`, r)
     const superseded = new Set<string>()
-    for (const r of latestByKey.values()) {
-      if (r.retired === true) continue
-      for (const sup of [r.supersedes ?? []].flat()) {
-        if (typeof sup === "string" && sup.trim() !== "") superseded.add(sup.trim())
-      }
+    for (const r of latestByKey.values()) if (r.retired !== true) for (const sup of [r.supersedes ?? []].flat()) if (typeof sup === "string" && sup.trim() !== "") superseded.add(sup.trim())
+    const inShape = String(p.variant ?? "").trim(), allowedSet = Array.isArray(p.allowed_targets) && p.allowed_targets.length > 0 ? new Set(p.allowed_targets.map(String)) : undefined
+    let cands = [...latestByKey.values()].filter((r) => {
+      const target = String(r.target ?? "").trim()
+      return r.role === SHAPE.DESCRIBED && r.retired !== true && target !== "" && !superseded.has(target) && (allowedSet === undefined || allowedSet.has(target)) && (inShape === "" || primaryInputShapeOf(r.inputs) === inShape)
+    })
+    if (cands.length > 0) {
+      const pAns = allowedSet === undefined ? await records(SHAPE.POSTERIOR, { cells: cands.map((s) => `schema/${String(s.target)}`) }).catch(() => ({ ok: false, body: null })) : { ok: false, body: null }
+      const posts = pAns.ok ? (pAns.body as { posts?: Array<{ alpha?: number; beta?: number }> } | null)?.posts : undefined
+      const negLift = (a = 1, b = 1): boolean => { const tot = a + b, n = tot - 2; if (n < 6) return false; const p0 = a / tot; return p0 + 1.28155 * Math.sqrt((p0 * (1 - p0)) / (tot + 1)) < 0.40 }
+      cands = cands.map((r, i) => ({ r, a: Number(posts?.[i]?.alpha ?? 1), b: Number(posts?.[i]?.beta ?? 1) })).filter(({ a, b }) => !negLift(a, b)).sort((x, y) => (Number(y.a > 1) - Number(x.a > 1)) || (Number(y.r.seq ?? 0) - Number(x.r.seq ?? 0))).map((x) => x.r)
+      const byIn = new Map<string, number>(); cands = cands.filter((r) => { const k = primaryInputShapeOf(r.inputs), c = byIn.get(k) ?? 0; if (c >= 8) return false; byIn.set(k, c + 1); return true })
     }
-    const inShape = String(p.variant ?? "").trim()
-    const allowedSet = Array.isArray(p.allowed_targets) && p.allowed_targets.length > 0
-      ? new Set(p.allowed_targets.map(String))
-      : undefined
-    activeInterpolateSchemas = [...latestByKey.values()]
-      .filter((r) => {
-        if (r.role !== SHAPE.DESCRIBED || r.retired === true) return false
-        const target = String(r.target ?? "").trim()
-        if (target === "" || superseded.has(target)) return false
-        if (allowedSet !== undefined && !allowedSet.has(target)) return false
-        if (inShape !== "" && primaryInputShapeOf(r.inputs) !== inShape) return false
-        return true
-      })
-      .sort((a, b) => String(a.target).localeCompare(String(b.target)))
+    activeInterpolateSchemas = cands.sort((a, b) => String(a.target).localeCompare(String(b.target)))
     if (activeInterpolateSchemas.length === 0) {
       return Response.json({ declined: true, shape: SHAPE.INTERPOLATE, why: "no active target schemas", spend: { prompt_bytes: 0 } })
     }
@@ -289,7 +282,8 @@ const make = async (p: Ask): Promise<Response> => {
   if (share > 0 || schema.rank_context === true) await rootOf()
   const byIdAll = new Map(all.map((r) => [String(r.id), r]))
   const ofRoot = (r: Row): boolean => { const s = byIdAll.get(String(r.selection_ref)); return (rootId !== "" && r.root === rootId) || (s !== undefined && ownSelection(s)) }
-  const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && (ofRoot(r) || (r.role === SHAPE.OWNER && r.root == null && r.selection_ref == null))) : []
+  const sharedOwner = (r: Row): boolean => r.role === SHAPE.OWNER && r.root == null && r.selection_ref == null
+  const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && (ofRoot(r) || sharedOwner(r))) : []
   const citesInput = (r: Row): boolean => [r.input_refs].flat().some((id) => inputIds.includes(String(id)))
   const reqRows = all.some((r) => r.shape === SHAPE.REQUIRES) ? all.filter((r) => r.shape === SHAPE.REQUIRES) : await records(SHAPE.READ, { shape: SHAPE.REQUIRES }).then((a) => (a.ok && Array.isArray(a.body) ? a.body as Row[] : []))
   const reqs = [...reqRows.filter((r) => r.role === SHAPE.OWNER).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).reduce((m, r) => m.set(JSON.stringify([String(r.for), String(r.needs)]), r), new Map<string, Row>()).values()].filter((r) => r.retired !== true)
@@ -306,7 +300,7 @@ const make = async (p: Ask): Promise<Response> => {
     for (const r of sort(rs)) { if (fitted.has(r.id)) continue; const size = JSON.stringify(shownAs(r)).length; if (spent + size <= cap) { spent += size; fitted.add(r.id) } }
   }
   const listed = (r: Row): number => wanted.findIndex((x) => matches(r, x, answersOf))
-  fill(kept, budget * share, (rs) => newestFirst(rs).sort((a, b) => listed(a) - listed(b)))
+  fill(kept, budget * share, (rs) => newestFirst(rs).sort((a, b) => (Number(sharedOwner(b)) - Number(sharedOwner(a))) || (listed(a) - listed(b))))
   fill(required, Math.min(budget, spent + budget * share))
   const naming = newestFirst(used.filter((r) => !isInput(r) && Array.isArray(r.against_refs) && r.against_refs.length > 0)).slice(0, 5)
   fill(naming, budget)

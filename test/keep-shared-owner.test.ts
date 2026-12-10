@@ -219,4 +219,50 @@ describe("shared owner kept context rows", () => {
     expect((lastPrompt!.inputs as Row[]).map((r) => r.id)).not.toContain("repo-shared")
     expect(noKeep.body.input_refs).not.toContain("repo-shared")
   })
+
+  test("[MUST-FAIL] unrooted role:owner repository rows survive >2x budget of kept answers_a_call episode outputs listed ahead of repository", async () => {
+    schemas = [{
+      ...schemas[0],
+      target: "request",
+      variant: "gap",
+      context_budget: 32000,
+      keep_share: 0.75,
+      rank_context: true,
+      context: [
+        { answers_a_call: true, keep: true },
+        { shape: "repository", latest_by: "repo", keep: true },
+        "hop",
+      ],
+      schema: { type: "object", required: ["none"], properties: { none: { type: "string" } } },
+    }]
+    const gap: Row = { shape: "gap", id: "gap-1", seq: 50, category: "walk_failure" }
+    const sel: Row = { shape: "selection", id: "sel-1", seq: 51, root: "gap-1" }
+    const repos: Row[] = Array.from({ length: 17 }, (_, i) => ({
+      shape: "repository", id: `repo-${i + 1}`, seq: 1 + i, repo: `vessel-${i + 1}`, branch: "dev", writer: "owner", role: "owner",
+    }))
+    const pad = "x".repeat(2400)
+    const callHops: Row[] = []
+    const callAnswers: Row[] = []
+    for (let i = 0; i < 25; i++) {
+      const cid = `call-${i + 1}`
+      callHops.push({ shape: "hop", id: `hop-s-${i + 1}`, seq: 100 + i * 2, root: "gap-1", selection_ref: sel.id, phase: "started", kind: "call", call_id: cid })
+      callAnswers.push({ shape: "fileContent", id: `ans-${i + 1}`, seq: 101 + i * 2, root: "gap-1", selection_ref: sel.id, role: "walk", call_id: cid, text: pad })
+    }
+    storeRows = [gap, sel, ...repos, ...callHops, ...callAnswers]
+    const refs = [gap.id, sel.id, ...repos.map((r) => r.id), ...callHops.map((h) => h.id), ...callAnswers.map((a) => a.id)]
+
+    const res = await fetch(`http://127.0.0.1:${port}/v2/impulses/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `ApiKey ${NODE_KEY}` },
+      body: JSON.stringify({
+        impulse: { pointer: { type: "request", shape: "request", variant: "gap", via_ref: "ch1", input_refs: refs, selection_ref: sel.id, call_id: "c-req" } },
+      }),
+    })
+    // Fake LLM returns { wanted: true } which fails request schema 422, but lastPrompt is captured before LLM schema check
+    expect([200, 422]).toContain(res.status)
+    const shownIds = (lastPrompt!.inputs as Row[]).map((r) => r.id)
+    for (const r of repos) expect(shownIds).toContain(r.id)
+    expect(shownIds).toContain("ans-25")
+    expect(shownIds).not.toContain("ans-1")
+  })
 })

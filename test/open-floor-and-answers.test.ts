@@ -251,3 +251,83 @@ describe("conditional multi-shape interpolation (shape: interpolate)", () => {
     expect(badVal.writes.length).toBe(0)
   })
 })
+
+describe("scale hardening: produce/interpolate negative-lift + 8-cap and bounded resolve socket timeout", () => {
+  test("[MUST-FAIL] interpolate excludes negative-lift schemas, caps at 8 per input shape, and setResolveMs aborts hung llm_completion with 504 unserved", async () => {
+    const KEY = "scale-hardening-key"
+    Object.assign(process.env, {
+      DESCRIBED_VESSEL_ID: "described-scale-test",
+      DESCRIBED_PORT: "8599",
+      DESCRIBED_ENDPOINT: "http://127.0.0.1:8599",
+      DISCOVERY_URL: "http://127.0.0.1:8199",
+      IDENTITY_VESSEL_URL: "http://127.0.0.1:8198",
+      METABOB_API_KEY: KEY,
+    })
+    const { produce, setResolveMs } = await import("../src/produce")
+    const { KEY: activeKey } = await import("../src/config")
+    const schemas = [
+      { shape: "shape_schema", id: "s-bad", seq: 1, role: "described", target: "bad_neg_lift", description: "loser", inputs: ["world_changed"], schema: { type: "object", properties: { v: { type: "string" } } } },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        shape: "shape_schema", id: `s-ok-${i}`, seq: 10 + i, role: "described", target: `coord_${String(i).padStart(2, "0")}`,
+        description: `coord ${i}`, inputs: ["world_changed"], schema: { type: "object", properties: { v: { type: "string" } } },
+      })),
+    ]
+    const ch = { shape: "channel", id: "ch1", calls: [{ pointer: { type: "llm_completion", model: "m1" }, input_field: "prompt", output_field: "content", producer_field: "model" }] }
+    const ask = { shape: "world_changed", id: "w1", seq: 100, role: "person", what: "test" }
+    let capturedPrompt = ""
+    let hangLlm = false
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const p = (JSON.parse(String(init?.body ?? "{}")) as { pointer?: Record<string, unknown> }).pointer ?? {}
+      if (p.type === "record_read" && p.shape === "shape_schema") return Response.json(schemas)
+      if (p.type === "record_read" && p.shape === "channel") return Response.json([ch])
+      if (p.type === "record_read" && p.shape === "requires") return Response.json([])
+      if (p.type === "record_read") return Response.json([ask])
+      if (p.type === "posterior") {
+        const cells = (p.cells as string[]) ?? []
+        return Response.json({
+          at_seq: 100,
+          posts: cells.map((c) => c === "schema/bad_neg_lift" ? { cell: c, alpha: 1.2, beta: 7.8, from: "cell" } : { cell: c, alpha: 1, beta: 1, from: "none" }),
+        })
+      }
+      if (p.type === "llm_completion") {
+        capturedPrompt = String(p.prompt ?? "")
+        if (hangLlm) {
+          return await new Promise<Response>((_res, rej) => {
+            init?.signal?.addEventListener("abort", () => rej(init.signal?.reason ?? new Error("aborted")), { once: true })
+          })
+        }
+        return Response.json({ content: JSON.stringify({ declined: "none" }), model: "m1" })
+      }
+      return Response.json({ ok: true })
+    }) as unknown as typeof fetch
+
+    try {
+      const mkReq = () => new Request("http://127.0.0.1:8599/v2/impulses/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `ApiKey ${activeKey}` },
+        body: JSON.stringify({ impulse: { pointer: { type: "interpolate", shape: "interpolate", variant: "world_changed", via_ref: "ch1", input_refs: ["w1"], selection_ref: "sel-1", call_id: "c-1" } } }),
+      })
+      const r1 = await produce(mkReq())
+      expect(r1.status).toBe(200)
+      const parsed = JSON.parse(capturedPrompt) as { target_schemas: Array<{ shape: string }> }
+      expect(parsed.target_schemas.length).toBe(8)
+      expect(parsed.target_schemas.some((s) => s.shape === "bad_neg_lift")).toBe(false)
+      expect(parsed.target_schemas.some((s) => s.shape === "coord_11")).toBe(true)
+
+      hangLlm = true
+      setResolveMs(60)
+      const t0 = performance.now()
+      const r2 = await produce(mkReq())
+      const elapsed = performance.now() - t0
+      expect(r2.status).toBe(504)
+      expect(elapsed).toBeLessThan(1000)
+      const b2 = (await r2.json()) as { failure?: { status?: number; unserved?: string } }
+      expect(b2.failure?.status).toBe(504)
+      expect(b2.failure?.unserved).toBe("llm_completion")
+    } finally {
+      setResolveMs(330_000)
+      globalThis.fetch = origFetch
+    }
+  })
+})

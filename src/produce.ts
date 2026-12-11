@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { authenticate } from "./auth"
-import { check, dropUnshown, matches, seqsToIds, shownIn, unseenIn, type SeqResolved, type ShownDropped } from "./check"
+import { check, dropUnshown, isValidOpenSchema, matches, seqsToIds, shownIn, unseenIn, type SeqResolved, type ShownDropped } from "./check"
 import { DISCOVERY_URL, KEY, ROUTE, SHAPE, VESSEL_ID } from "./config"
 
 type Row = { id: string; [k: string]: unknown }
@@ -112,7 +112,7 @@ const make = async (p: Ask): Promise<Response> => {
     const inShape = String(p.variant ?? "").trim(), allowedSet = Array.isArray(p.allowed_targets) && p.allowed_targets.length > 0 ? new Set(p.allowed_targets.map(String)) : undefined
     let cands = [...latestByKey.values()].filter((r) => {
       const target = String(r.target ?? "").trim()
-      return r.role === SHAPE.DESCRIBED && r.retired !== true && target !== "" && !superseded.has(target) && (allowedSet === undefined || allowedSet.has(target)) && (inShape === "" || primaryInputShapeOf(r.inputs) === inShape)
+      return r.role === SHAPE.DESCRIBED && isValidOpenSchema(r) && !superseded.has(target) && (allowedSet === undefined || allowedSet.has(target)) && (inShape === "" || primaryInputShapeOf(r.inputs) === inShape)
     })
     if (cands.length > 0) {
       const pAns = allowedSet === undefined ? await records(SHAPE.POSTERIOR, { cells: cands.map((s) => `schema/${String(s.target)}`) }).catch(() => ({ ok: false, body: null })) : { ok: false, body: null }
@@ -168,12 +168,14 @@ const make = async (p: Ask): Promise<Response> => {
     keep_share: 0.5,
     rank_context: true,
   } as Row)
+  if (typeof p.via_ref !== "string" || p.via_ref === "") return fail(422, `via_ref ${JSON.stringify(p.via_ref ?? null)} names no channel row`)
   const chs = await records(SHAPE.READ, { shape: SHAPE.CHANNEL, ids: [p.via_ref] })
   if (!chs.ok) return fail(chs.status, chs.text, unservedOf(chs.text))
   const [channel] = chs.body as Row[]
   if (channel === undefined || !Array.isArray(channel.calls)) return fail(422, `via_ref ${JSON.stringify(p.via_ref ?? null)} names no channel row`)
   const budget = validBudget(schema.context_budget) ?? validBudget(channel.context_budget) ?? CONTEXT_BUDGET
-  const ins = await records(SHAPE.READ, { ids: p.input_refs })
+  const cleanRefs = Array.isArray(p.input_refs) ? p.input_refs.filter((x): x is string => typeof x === "string") : []
+  const ins = cleanRefs.length > 0 ? await records(SHAPE.READ, { ids: cleanRefs }) : { ok: true, status: 200, body: [], text: "" }
   if (!ins.ok) return fail(ins.status, ins.text, unservedOf(ins.text))
   if (!Array.isArray(schema.inputs)) return fail(422, SHAPE.SCHEMA)
 
@@ -242,7 +244,7 @@ const make = async (p: Ask): Promise<Response> => {
         const fields = [o["x-inputs"]].flat().filter((x): x is string => typeof x === "string" && x.length > 0)
         const vals = fields.map((f) => [...new Set(inputRows.map((r) => (Object.hasOwn(r, f) ? r[f] : undefined)).filter((x) => x !== undefined && x !== null && x !== ""))]).find((v) => v.length > 0) ?? []
         if (vals.length === 0) { if (o.optional === true) continue; return { unbound: `${k}: input rows lack ${fields.join("|")}` } }
-        out.push([k, vals.length === 1 ? vals[0] : vals]); continue
+        out.push([k, k === "ids" || k === "asks" || vals.length !== 1 ? vals : vals[0]]); continue
       }
       if (typeof o?.["x-since"] === "string") {
         const a = await records(SHAPE.SUMMARY, { shape: String(o["x-since"]), summarize: ["shape"] })
@@ -275,6 +277,9 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const tooBig = used.filter((r) => isInput(r) && JSON.stringify(unspent(r)).length > INPUT_ROW_MAX)
   if (tooBig.length > 0) return fail(422, `input rows too big to show whole: ${tooBig.map((r) => `${String(r.shape)} ${r.id} (${JSON.stringify(unspent(r)).length} bytes)`).join(", ")}`)
+  const inCap = Math.max(budget, INPUT_ROW_MAX), inKeep = new Set<string>(); let inSpent = 0
+  for (const r of [...used.filter(isInput)].sort((a, b) => Number(b.seq ?? 0) - Number(a.seq ?? 0))) { const sz = JSON.stringify(unspent(r)).length; if (inKeep.size === 0 || inSpent + sz <= inCap) { inSpent += sz; inKeep.add(r.id) } }
+  used = used.filter((r) => !isInput(r) || inKeep.has(r.id))
 
   const order = new Map(used.map((r, i) => [r.id, typeof r.seq === "number" ? r.seq : i]))
   const newestFirst = (rs: Row[]): Row[] => [...rs].sort((a, b) => (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0))

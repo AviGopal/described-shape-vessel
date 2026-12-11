@@ -44,6 +44,50 @@ describe("open floor & answers_a_call matching", () => {
     expect(check(meta, { ...valid, inputs: [{ shape: "world_changed", ask: true }] }).ok).toBe(false)
     expect(check(meta, { ...valid, schema: { ...valid.schema, required: ["dir_1"] } }).ok).toBe(false)
     expect(check(meta, { ...valid, schema: { type: "object", properties: { dirs: { type: "array", items: { type: "string" } } } } }).ok).toBe(false)
+    expect(check(meta, { ...valid, target: "llm_completion" }).ok).toBe(false)
+    expect(check(meta, { ...valid, target: "record_read" }).ok).toBe(false)
+    for (const badIn of ["hop", "selection", "gap", "activity_template", "bounded_shell", "cwd", "6aa83b8971f493d126807fb2613e0c9b926320b55a67e6d85e39761e10fbb2bf", "human_surface:ui_view"]) {
+      expect(check(meta, { ...valid, inputs: [badIn] }).ok).toBe(false)
+    }
+  })
+
+  test("[MUST-FAIL] isValidOpenSchema rejects reserved targets, bookkeeping/tool/hex inputs, and missing via_ref returns 422 without querying record_read", async () => {
+    const { isValidOpenSchema } = await import("../src/check")
+    expect(isValidOpenSchema({ target: "llm_completion", inputs: ["world_changed"] })).toBe(false)
+    expect(isValidOpenSchema({ target: "hop_execution_lane", inputs: ["hop"] })).toBe(false)
+    expect(isValidOpenSchema({ target: "selection_strand_digest", inputs: ["selection"] })).toBe(false)
+    expect(isValidOpenSchema({ target: "unscoped_triage", inputs: [{ shape: "gap" }] })).toBe(false)
+    expect(isValidOpenSchema({ target: "superposition_arm", inputs: ["6aa83b8971f493d126807fb2613e0c9b926320b55a67e6d85e39761e10fbb2bf"] })).toBe(false)
+    expect(isValidOpenSchema({ target: "vessel_proj", inputs: ["world_changed"] })).toBe(true)
+
+    const KEY = "missing-via-test-key"
+    Object.assign(process.env, {
+      DESCRIBED_VESSEL_ID: "described-via-test", DESCRIBED_PORT: "8598",
+      DESCRIBED_ENDPOINT: "http://127.0.0.1:8598", DISCOVERY_URL: "http://127.0.0.1:8197",
+      IDENTITY_VESSEL_URL: "http://127.0.0.1:8196", METABOB_API_KEY: KEY,
+    })
+    const { produce } = await import("../src/produce")
+    const { KEY: activeKey } = await import("../src/config")
+    const askedPointers: Array<Record<string, unknown>> = []
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const p = (JSON.parse(String(init?.body ?? "{}")) as { pointer?: Record<string, unknown> }).pointer ?? {}
+      askedPointers.push(p)
+      if (p.type === "record_read" && p.shape === "shape_schema") return Response.json([])
+      return Response.json({ error: "unexpected" }, { status: 400 })
+    }) as unknown as typeof fetch
+    try {
+      const req = new Request("http://127.0.0.1:8598/v2/impulses/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `ApiKey ${activeKey}` },
+        body: JSON.stringify({ impulse: { pointer: { type: "llm_completion", shape: "llm_completion", input_refs: ["w1"], selection_ref: "s1", call_id: "c1" } } }),
+      })
+      const res = await produce(req)
+      expect(res.status).toBe(422)
+      expect(askedPointers.some((p) => p.type === "record_read" && p.shape === "channel")).toBe(false)
+    } finally {
+      globalThis.fetch = origFetch
+    }
   })
 })
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { RESERVED_SERVICE_CALLS, isValidOpenSchema } from "./check"
 import { PORT, ROUTE, SHAPE, VESSEL_ID } from "./config"
 import { beat, register } from "./heartbeat"
 import { fail, produce, records, setOnSchemaChanged } from "./produce"
@@ -6,8 +7,13 @@ import { onServeError } from "./serve-error"
 
 const listOf = (v: unknown): unknown => Array.isArray(v) ? v : (v as { content?: unknown } | null)?.content
 const targetsOf = (rows: unknown[]): string[] => {
-  const active = (rows as Array<{ target: string; role?: unknown; retired?: unknown }>).filter((r) => r.retired !== true)
-  const base = active.map((r) => String(r.target)).filter((t) => t !== "activity_template")
+  const active = rows.filter((x): x is Record<string, unknown> => {
+    if (typeof x !== "object" || x === null || Array.isArray(x)) return false
+    const r = x as Record<string, unknown>, tgt = typeof r.target === "string" ? r.target.trim() : ""
+    if (r.retired === true || r.role === "walk" || tgt === "" || RESERVED_SERVICE_CALLS.has(tgt)) return false
+    return r.role !== SHAPE.DESCRIBED || isValidOpenSchema(r)
+  })
+  const base = active.map((r) => String(r.target).trim())
   const hasDescribed = active.some((r) => r.role === SHAPE.DESCRIBED)
   return [...new Set([...base, ...(hasDescribed ? [SHAPE.INTERPOLATE] : [])])]
 }

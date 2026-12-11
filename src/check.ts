@@ -82,19 +82,55 @@ export const matches = (r: Record<string, unknown>, e: unknown, answersOf?: (r: 
     v === null ? (r[k] === undefined || r[k] === null) : Array.isArray(v) ? v.includes(r[k]) : r[k] === v)
 }
 
-const CONSTITUTIONAL_TARGETS = new Set([
-  "answer", "due", "request", "world_changed", "request_acts", "owner_seeded",
-  "outcome", "activity_template", "gap", "gapObservation", "gap_observation",
-  "stability", "person_wait", "ask_state", "authentication", "failure", "hop",
-  "posterior", "record_lapsed", "record_read", "record_summary", "record_wait",
-  "record_wait_exact", "record_write", "selection", "channel", "shape_schema",
-  "shape_description", "arm", "prior", "requires", "credits", "repository",
-  "rhythm", "failure_rule", "infra_window", "hold_fact", "wait_bound",
-  "stall_rule", "suite_bound", "land_verdict", "interpolate",
+export const RESERVED_SERVICE_CALLS = new Set([
+  "activity_template", "interpolate", "produce", "llm_completion",
+  "llmModelPolicy", "llmModelPolicy_write", "shapeDescriptions", "shapeProducers",
+  "vesselCapability", "vesselEndpoint", "vesselHealth", "vesselList", "vesselRegistry",
+  "conceptSearch", "record_lapsed", "record_read", "record_summary", "record_wait",
+  "record_wait_exact", "record_write", "posterior",
 ])
+export const RESERVED_OPEN_TARGETS = new Set([
+  "answer", "due", "request", "world_changed", "request_acts", "owner_seeded",
+  "owner_template_seed", "outcome", "gap", "gapObservation", "gap_observation",
+  "stability", "person_wait", "ask_state", "authentication", "failure", "hop",
+  "selection", "channel", "shape_schema", "shape_description", "arm", "prior",
+  "requires", "credits", "repository", "rhythm", "failure_rule", "infra_window",
+  "hold_fact", "wait_bound", "stall_rule", "suite_bound", "land_verdict",
+  "attempt_explanation", "change_wanted", "capabilityObservation",
+  "surface_watch", "target_watch", "target_probe", "uiView_write",
+  "dispatch_id", "shell", "bash", "bounded_shell", "fs_read", "fs_write", "fs_edit",
+  "git_status", "git_diff", "git_commit", "git_worktree", "git_land", "gap_check",
+  "gap_recheck", "walk_trees_reclaim", "walk_failure_detect", "trace_compile",
+  "posterior_drift_check", "code_search", "code_find_function", "code_find_import",
+  "code_insert_after_line", "code_replace_lines", "code_read_lines", "code_add_import",
+  "code_verify_typecheck", "web_search", "shellResult", "boundedShellResult",
+  "fileContent", "fileWriteResult", "fileEditResult", "gitStatus", "gitDiff",
+  "gitCommitResult", "gitWorktree", "gitLand", "walkTreesReclaim", "walkFailureReport",
+  "traceCompileResult", "posteriorDriftReport", "codeSearchResult",
+  "codeFindFunctionResult", "codeFindImportResult", "codeInsertResult",
+  "codeReplaceResult", "codeReadResult", "codeAddImportResult", "codeTypecheckResult",
+  "webSearchResult", "scriptRunResult", "recordReadResult", "recordSummary", "posteriorResult",
+  ...RESERVED_SERVICE_CALLS,
+])
+export const NON_PROJECTABLE_INPUTS = new Set([...RESERVED_OPEN_TARGETS, "cwd", "event_ref", "string", "number", "integer", "boolean", "object", "array", "null", "undefined", "pool", "repo", "evidence_refs", "commit_message"].filter((x) => x !== "world_changed"))
 const SCALAR_TYPES = new Set(["string", "number", "integer", "boolean"])
 const TARGET_RE = /^[a-z][a-z0-9_]{2,63}$/
+const INPUT_SHAPE_RE = /^[A-Za-z][A-Za-z0-9_-]{1,63}$/
+const HEX_ID_RE = /^[0-9a-f]{16,}$/i
 const FIELD_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/
+export const isValidOpenTarget = (t: string): boolean => TARGET_RE.test(t) && !RESERVED_OPEN_TARGETS.has(t)
+export const isValidOpenInput = (sh: string): boolean => INPUT_SHAPE_RE.test(sh) && !HEX_ID_RE.test(sh) && !NON_PROJECTABLE_INPUTS.has(sh)
+const inputShapeOf = (e: unknown): string | null =>
+  typeof e === "string" ? e.trim()
+  : typeof e === "object" && e !== null && !Array.isArray(e) && (e as { ask?: unknown }).ask !== true && typeof (e as { shape?: unknown }).shape === "string"
+    ? String((e as { shape: string }).shape).trim()
+    : null
+export const isValidOpenSchema = (r: Record<string, unknown>): boolean => {
+  if (r.retired === true || r.ask === true) return false
+  if (!isValidOpenTarget(typeof r.target === "string" ? r.target.trim() : "")) return false
+  if (!Array.isArray(r.inputs) || r.inputs.length === 0) return false
+  return r.inputs.every((e) => { const sh = inputShapeOf(e); return sh !== null && isValidOpenInput(sh) })
+}
 
 export const check = (schema: object, body: unknown): { ok: boolean; errors: string } => {
   const validate = ajv.compile(schema)
@@ -102,11 +138,11 @@ export const check = (schema: object, body: unknown): { ok: boolean; errors: str
   if ((schema as Record<string, unknown>)["x-non-constitutional-target"] === true && typeof body === "object" && body !== null && !Array.isArray(body)) {
     const b = body as Record<string, unknown>
     const tgt = typeof b.target === "string" ? b.target.trim() : ""
-    if (!TARGET_RE.test(tgt) || CONSTITUTIONAL_TARGETS.has(tgt)) return { ok: false, errors: `target ${JSON.stringify(b.target)} must be a non-constitutional snake_case identifier` }
+    if (!isValidOpenTarget(tgt)) return { ok: false, errors: `target ${JSON.stringify(b.target)} must be a non-constitutional snake_case identifier` }
     if (b.ask === true) return { ok: false, errors: "shape_schema must not declare ask: true" }
     const ins = Array.isArray(b.inputs) ? b.inputs : []
-    if (ins.length === 0 || ins.some((e) => typeof e === "string" ? e.trim() === "" : !(typeof e === "object" && e !== null && typeof (e as { shape?: unknown }).shape === "string" && String((e as { shape: string }).shape).trim() !== "" && (e as { ask?: unknown }).ask !== true))) {
-      return { ok: false, errors: "inputs must list non-empty input shape names and never set ask: true" }
+    if (ins.length === 0 || ins.some((e) => { const sh = inputShapeOf(e); return sh === null || !isValidOpenInput(sh) })) {
+      return { ok: false, errors: "inputs must list valid open input shape names (never constitutional, bookkeeping, tool, or hex ids) and never set ask: true" }
     }
     const sub = b.schema as Record<string, unknown> | undefined
     if (typeof sub !== "object" || sub === null || Array.isArray(sub) || sub.type !== "object") return { ok: false, errors: "schema must be a JSON Schema object with type: \"object\"" }
@@ -130,7 +166,7 @@ export const check = (schema: object, body: unknown): { ok: boolean; errors: str
         : Array.isArray(b.supersedes) && b.supersedes.length > 0 && b.supersedes.every((x) => typeof x === "string")
           ? (b.supersedes as string[])
           : null
-      if (supList === null || supList.some((x) => !TARGET_RE.test(x.trim()) || CONSTITUTIONAL_TARGETS.has(x.trim()))) {
+      if (supList === null || supList.some((x) => !isValidOpenTarget(x.trim()))) {
         return { ok: false, errors: "supersedes must be a non-constitutional snake_case target name or non-empty array of target names" }
       }
     }

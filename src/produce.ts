@@ -231,8 +231,23 @@ const make = async (p: Ask): Promise<Response> => {
     if (typeof c?.shape === "string" && typeof c.on === "string" && w[c.on] !== undefined) for (const r of used) if (r !== w && r.shape === c.shape && r[c.on] === w[c.on]) left.add(r.id)
   }
   used = used.filter((r) => !left.has(r.id))
+  const wantsOwnRequests = p.shape === "request" && wanted.some((x) => (typeof x === "string" ? x === "request" : typeof x === "object" && x !== null && (x as { shape?: unknown }).shape === "request"))
+  const recentReqIds = wantsOwnRequests
+    ? new Set(all.filter((r) => r.shape === "request" && !elsewhere(r)).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).slice(-8).map((r) => r.id))
+    : undefined
   const isWhole = (r: Row): boolean => !isInput(r) && entryOf(r)?.whole === true
-  const shownAs = (r: Row): Row => isInput(r) ? unspent(r) : clip(unspent(r), isWhole(r) ? INPUT_ROW_MAX : CONTEXT_ROW_MAX)
+  const compactReq = (r: Row): Row => {
+    const ptr = typeof r.pointer === "object" && r.pointer !== null ? r.pointer as Record<string, unknown> : undefined
+    return {
+      id: r.id, seq: r.seq, shape: r.shape,
+      ...(typeof r.why === "string" && r.why !== "" ? { why: r.why.slice(0, 300) } : {}),
+      ...(ptr ? { pointer_type: ptr.type, pointer: ptr } : {}),
+      ...(typeof r.none === "string" && r.none !== "" ? { none: r.none.slice(0, 300) } : {}),
+    }
+  }
+  const shownAs = (r: Row): Row => isInput(r) ? unspent(r)
+    : (wantsOwnRequests && r.shape === "request" ? clip(compactReq(r), 1024) : clip(unspent(r), isWhole(r) ? INPUT_ROW_MAX : CONTEXT_ROW_MAX))
+  if (recentReqIds !== undefined) used = used.filter((r) => r.shape !== "request" || recentReqIds.has(r.id))
   const inputRows = used.filter(isInput), inputIds = inputRows.map((r) => r.id)
 
   const bound = async (pointer: object): Promise<object | { unbound: string }> => {
@@ -305,7 +320,7 @@ const make = async (p: Ask): Promise<Response> => {
     for (const r of sort(rs)) { if (fitted.has(r.id)) continue; const size = JSON.stringify(shownAs(r)).length; if (spent + size <= cap) { spent += size; fitted.add(r.id) } }
   }
   const listed = (r: Row): number => wanted.findIndex((x) => matches(r, x, answersOf))
-  fill(kept, budget * share, (rs) => newestFirst(rs).sort((a, b) => (Number(sharedOwner(b)) - Number(sharedOwner(a))) || (listed(a) - listed(b))))
+  fill(kept, budget * share, (rs) => [...rs].sort((a, b) => (Number(sharedOwner(b)) - Number(sharedOwner(a))) || (listed(a) - listed(b)) || ((order.get(b.id) ?? 0) - (order.get(a.id) ?? 0))))
   fill(required, Math.min(budget, spent + budget * share))
   const naming = newestFirst(used.filter((r) => !isInput(r) && Array.isArray(r.against_refs) && r.against_refs.length > 0)).slice(0, 5)
   fill(naming, budget)

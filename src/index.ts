@@ -7,9 +7,17 @@ import { onServeError } from "./serve-error"
 
 const listOf = (v: unknown): unknown => Array.isArray(v) ? v : (v as { content?: unknown } | null)?.content
 const targetsOf = (rows: unknown[]): string[] => {
-  const active = rows.filter((x): x is Record<string, unknown> => {
-    if (typeof x !== "object" || x === null || Array.isArray(x)) return false
-    const r = x as Record<string, unknown>, tgt = typeof r.target === "string" ? r.target.trim() : ""
+  const latest = new Map<string, Record<string, unknown>>()
+  const sorted = [...rows]
+    .filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x))
+    .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))
+  for (const r of sorted) {
+    const tgt = typeof r.target === "string" ? r.target.trim() : ""
+    if (tgt === "") continue
+    latest.set(`${tgt}|${String(r.variant ?? "")}`, r)
+  }
+  const active = [...latest.values()].filter((r) => {
+    const tgt = typeof r.target === "string" ? r.target.trim() : ""
     if (r.retired === true || r.role === "walk" || tgt === "" || RESERVED_SERVICE_CALLS.has(tgt)) return false
     return r.role !== SHAPE.DESCRIBED || isValidOpenSchema(r)
   })

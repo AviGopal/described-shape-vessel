@@ -5,7 +5,7 @@ const ajv = new Ajv({ strict: false })
 
 export const unseenIn = (schema: unknown, body: unknown, ids: Set<string>, at = "", dropping = false): Array<{ at: string; value: string }> => {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return []
-  const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown }
+  const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown; anyOf?: unknown[]; oneOf?: unknown[]; allOf?: unknown[] }
   const bad: Array<{ at: string; value: string }> = []
   if ((s["x-shown"] === true || (dropping && s["x-shown"] === "drop")) && typeof body === "string" && !ids.has(body)) {
     bad.push({ at: at || "/", value: body })
@@ -16,6 +16,9 @@ export const unseenIn = (schema: unknown, body: unknown, ids: Set<string>, at = 
     }
   }
   if (s.items && Array.isArray(body)) body.forEach((v, i) => bad.push(...unseenIn(s.items, v, ids, `${at}/${i}`, dropping)))
+  for (const branch of [...(s.anyOf ?? []), ...(s.oneOf ?? []), ...(s.allOf ?? [])]) {
+    bad.push(...unseenIn(branch, body, ids, at, dropping))
+  }
   return bad
 }
 
@@ -25,20 +28,29 @@ export const shownIn = (schema: unknown, body: unknown, ids: Set<string>): strin
 export type SeqResolved = Array<{ at: string; seq: string; id: string }>
 export const seqsToIds = (schema: unknown, body: unknown, bySeq: Map<string, string>, resolved: SeqResolved = [], at = ""): unknown => {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return body
-  const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown }
-  if ((s["x-shown"] === true || s["x-shown"] === "drop") && typeof body === "string") {
-    const id = bySeq.get(body)
-    if (id === undefined) return body
-    resolved.push({ at: at || "/", seq: body, id })
-    return id
+  const s = schema as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown; anyOf?: unknown[]; oneOf?: unknown[]; allOf?: unknown[] }
+  if (s["x-shown"] === true || s["x-shown"] === "drop") {
+    const key = typeof body === "string" ? body : (typeof body === "number" && Number.isInteger(body) ? String(body) : undefined)
+    if (key !== undefined) {
+      const id = bySeq.get(key)
+      if (id !== undefined) {
+        resolved.push({ at: at || "/", seq: key, id })
+        return id
+      }
+    }
+    return body
   }
-  if (s.properties && typeof body === "object" && body !== null && !Array.isArray(body)) {
-    const out: Record<string, unknown> = { ...(body as Record<string, unknown>) }
+  let cur = body
+  if (s.properties && typeof cur === "object" && cur !== null && !Array.isArray(cur)) {
+    const out: Record<string, unknown> = { ...(cur as Record<string, unknown>) }
     for (const [k, sub] of Object.entries(s.properties)) if (k in out) out[k] = seqsToIds(sub, out[k], bySeq, resolved, `${at}/${k}`)
-    return out
+    cur = out
   }
-  if (s.items && Array.isArray(body)) return body.map((v, i) => seqsToIds(s.items, v, bySeq, resolved, `${at}/${i}`))
-  return body
+  if (s.items && Array.isArray(cur)) cur = cur.map((v, i) => seqsToIds(s.items, v, bySeq, resolved, `${at}/${i}`))
+  for (const branch of [...(s.anyOf ?? []), ...(s.oneOf ?? []), ...(s.allOf ?? [])]) {
+    cur = seqsToIds(branch, cur, bySeq, resolved, at)
+  }
+  return cur
 }
 
 export type ShownDropped = Array<{ at: string; value: string }>
@@ -46,28 +58,33 @@ const GONE = Symbol("dropped")
 export const dropUnshown = (schema: unknown, body: unknown, ids: Set<string>, dropped: ShownDropped = []): unknown => {
   const go = (sub: unknown, val: unknown, at: string): unknown => {
     if (typeof sub !== "object" || sub === null || Array.isArray(sub)) return val
-    const s = sub as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown; maxItems?: unknown }
-    if (s["x-shown"] === "drop" && typeof val === "string" && !ids.has(val)) {
-      dropped.push({ at: at || "/", value: val })
+    const s = sub as { "x-shown"?: boolean | "drop"; properties?: Record<string, unknown>; items?: unknown; maxItems?: unknown; anyOf?: unknown[]; oneOf?: unknown[]; allOf?: unknown[] }
+    if (s["x-shown"] === "drop" && (typeof val !== "string" || !ids.has(val))) {
+      dropped.push({ at: at || "/", value: typeof val === "string" ? val : JSON.stringify(val) })
       return GONE
     }
-    if (s.properties && typeof val === "object" && val !== null && !Array.isArray(val)) {
-      const out: Record<string, unknown> = { ...(val as Record<string, unknown>) }
+    let cur = val
+    if (s.properties && typeof cur === "object" && cur !== null && !Array.isArray(cur)) {
+      const out: Record<string, unknown> = { ...(cur as Record<string, unknown>) }
       for (const [k, child] of Object.entries(s.properties)) {
         if (!(k in out)) continue
         const v = go(child, out[k], `${at}/${k}`)
         if (v === GONE) delete out[k]
         else out[k] = v
       }
-      return out
+      cur = out
     }
-    if (s.items && Array.isArray(val)) {
+    if (s.items && Array.isArray(cur)) {
       const from = dropped.length
-      const kept = val.map((v, i) => go(s.items, v, `${at}/${i}`)).filter((v) => v !== GONE)
+      const kept = cur.map((v, i) => go(s.items, v, `${at}/${i}`)).filter((v) => v !== GONE)
       if (typeof s.maxItems === "number") dropped.splice(from + s.maxItems)
-      return kept
+      cur = kept
     }
-    return val
+    for (const branch of [...(s.anyOf ?? []), ...(s.oneOf ?? []), ...(s.allOf ?? [])]) {
+      cur = go(branch, cur, at)
+      if (cur === GONE) return GONE
+    }
+    return cur
   }
   const out = go(schema, body, "")
   return out === GONE ? undefined : out

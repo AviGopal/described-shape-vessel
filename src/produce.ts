@@ -77,8 +77,12 @@ const unspent = <T>(v: T): T => Array.isArray(v) ? v.map(unspent) as T : typeof 
   : Object.fromEntries(Object.entries(v).filter(([k, x]) => k !== "spend" || typeof x !== "object" || x === null).map(([k, x]) => [k, unspent(x)])) as T
 const journalRefused = (shape: string, why: string, end: Ending, promptBytes: number): void =>
   console.error(`[described] produce ${shape} refused 422 (${why}): stop_reason ${end.stop_reason ?? "unknown"}, output_tokens ${end.output_tokens ?? "unknown"}, prompt ${promptBytes} bytes`)
-const FENCE = /```[^\n`]*\n?([\s\S]*?)```/g
-const unfenced = (t: string): string => { const b = [...t.matchAll(FENCE)]; return b.length === 1 ? b[0][1] : t }
+const OUTER_FENCE = /```[^\n`]*\n([\s\S]*)\n```/
+const unfenced = (t: string): string => {
+  try { JSON.parse(t); return t } catch {}
+  const m = t.match(OUTER_FENCE)
+  return m ? m[1]! : t
+}
 let resolveMs = 330_000, onSchemaChanged: (() => Promise<void>) | undefined
 export const setResolveMs = (ms: number): void => { resolveMs = ms }
 export const setOnSchemaChanged = (fn: (() => Promise<void>) | undefined): void => { onSchemaChanged = fn }
@@ -154,7 +158,12 @@ const make = async (p: Ask): Promise<Response> => {
     const sch = await records(SHAPE.READ, { shape: SHAPE.SCHEMA, where: { target: p.shape } })
     if (!sch.ok) return fail(sch.status, sch.text, unservedOf(sch.text))
     const want = String(p.variant ?? "")
-    ;[rawSchema] = (sch.body as Row[]).filter((r) => String(r.variant ?? "") === want).reverse()
+    const latestByKey = new Map<string, Row>()
+    for (const r of [...(sch.body as Row[])].sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))) {
+      latestByKey.set(`${String(r.target ?? "")}|${String(r.variant ?? "")}`, r)
+    }
+    rawSchema = latestByKey.get(`${p.shape}|${want}`)
+    if (rawSchema?.retired === true) return fail(422, `shape_schema ${p.shape}${want ? `:${want}` : ""} is retired`)
   }
   const unseeded = rawSchema === undefined
   const schema: Row = rawSchema ?? ({
@@ -193,16 +202,47 @@ const make = async (p: Ask): Promise<Response> => {
     const rr = rootRowOf(), x = all.find((r) => r.id === id)
     return rr !== undefined && rr.gap_id !== undefined && rr.gap_id !== null && rr.gap_id !== "" && x !== undefined && x.shape === rr.shape && x.role === rr.role && JSON.stringify(x.gap_id) === JSON.stringify(rr.gap_id)
   }
-  const elsewhere = (r: Row): boolean => r.root !== undefined && rootId !== undefined && rootId !== "" && r.root !== rootId && !sameGap(String(r.root))
+  const byIdAll = new Map(all.map((r) => [String(r.id), r]))
+  let ancestorCacheAt: string | undefined, ancestorIdsCache = new Set<string>()
+  const ancestorIdsOf = (): Set<string> => {
+    if (ancestorCacheAt === rootId) return ancestorIdsCache
+    ancestorCacheAt = rootId
+    const anc = new Set<string>()
+    const rr = rootRowOf()
+    if (rr !== undefined) {
+      let frontier = [rr.input_refs ?? []].flat().map(String).filter(Boolean)
+      for (let hop = 0; hop < 6 && frontier.length > 0; hop++) {
+        const next: string[] = []
+        for (const id of frontier) {
+          if (anc.has(id) || id === rootId) continue
+          anc.add(id)
+          const row = byIdAll.get(id)
+          if (row !== undefined) {
+            for (const ref of [row.input_refs ?? []].flat().map(String)) if (ref !== "" && !anc.has(ref)) next.push(ref)
+          }
+        }
+        frontier = next
+      }
+    }
+    ancestorIdsCache = anc
+    return anc
+  }
+  const elsewhere = (r: Row): boolean => {
+    if (r.root === undefined || rootId === undefined || rootId === "" || r.root === rootId || sameGap(String(r.root))) return false
+    const anc = ancestorIdsOf()
+    return !anc.has(String(r.id)) && !anc.has(String(r.root))
+  }
   const ownSelection = (sel: Row): boolean => typeof sel.root === "string" && sel.root !== "" && rootId !== undefined && rootId !== "" && !elsewhere(sel)
   if (hasCallAnswers) await rootOf()
+  const CALL_ANSWER_EXCLUDED = new Set(["request", "answer", "outcome", "due", "land_verdict", "shape_schema", p.shape])
   const answersOf = hasCallAnswers ? (() => {
-    const byId = new Map(all.map((r) => [String(r.id), r])), ownSel = (sid: unknown): boolean => { const s = byId.get(String(sid)); return s !== undefined && s.shape === "selection" && (rootId === "" || ownSelection(s)) }
+    const ownSel = (sid: unknown): boolean => { const s = byIdAll.get(String(sid)); return s !== undefined && s.shape === "selection" && (rootId === "" || ownSelection(s)) }
     const calls = new Set(all.filter((r) => r.shape === "hop" && r.phase === "started" && (r.kind === "call" || r.kind === "run") && ownSel(r.selection_ref) && typeof r.call_id === "string").map((r) => String(r.call_id)))
     return (r: Record<string, unknown>): boolean => {
       if (unseeded && rootId !== "" && String(r.id) === rootId) return true
       if (r.shape !== "hop" && typeof r.call_id === "string" && calls.has(r.call_id)) return true
-      if (r.role === SHAPE.DESCRIBED && r.shape !== "request" && r.shape !== p.shape && (ownSel(r.selection_ref) || (rootId !== "" && r.root === rootId))) return true
+      if (r.role === SHAPE.DESCRIBED && !CALL_ANSWER_EXCLUDED.has(String(r.shape)) && (ownSel(r.selection_ref) || (rootId !== "" && r.root === rootId))) return true
+      if (r.role === "person" && (r.shape === "land_verdict" || r.shape === "outcome")) return true
       return false
     }
   })() : undefined
@@ -290,18 +330,24 @@ const make = async (p: Ask): Promise<Response> => {
     const pType = String((pointer as { type?: unknown }).type ?? ""), body = boundReadRows(unspent(r.body), pType)
     looked.push(body); if (mark === true) ownerShown.push(body); answered.push({ type: pType, answer: body })
   }
-  const tooBig = used.filter((r) => isInput(r) && JSON.stringify(unspent(r)).length > INPUT_ROW_MAX)
-  if (tooBig.length > 0) return fail(422, `input rows too big to show whole: ${tooBig.map((r) => `${String(r.shape)} ${r.id} (${JSON.stringify(unspent(r)).length} bytes)`).join(", ")}`)
   const inCap = Math.max(budget, INPUT_ROW_MAX), inKeep = new Set<string>(); let inSpent = 0
   for (const r of [...used.filter(isInput)].sort((a, b) => Number(b.seq ?? 0) - Number(a.seq ?? 0))) { const sz = JSON.stringify(unspent(r)).length; if (inKeep.size === 0 || inSpent + sz <= inCap) { inSpent += sz; inKeep.add(r.id) } }
   used = used.filter((r) => !isInput(r) || inKeep.has(r.id))
+  const tooBig = used.filter((r) => isInput(r) && JSON.stringify(unspent(r)).length > INPUT_ROW_MAX)
+  if (tooBig.length > 0) return fail(422, `input rows too big to show whole: ${tooBig.map((r) => `${String(r.shape)} ${r.id} (${JSON.stringify(unspent(r)).length} bytes)`).join(", ")}`)
 
   const order = new Map(used.map((r, i) => [r.id, typeof r.seq === "number" ? r.seq : i]))
   const newestFirst = (rs: Row[]): Row[] => [...rs].sort((a, b) => (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0))
   const share = typeof schema.keep_share === "number" && schema.keep_share > 0 && schema.keep_share <= 1 ? schema.keep_share : 0
   if (share > 0 || schema.rank_context === true) await rootOf()
-  const byIdAll = new Map(all.map((r) => [String(r.id), r]))
-  const ofRoot = (r: Row): boolean => { const s = byIdAll.get(String(r.selection_ref)); return (rootId !== "" && r.root === rootId) || (s !== undefined && ownSelection(s)) }
+  const ofRoot = (r: Row): boolean => {
+    if (elsewhere(r)) return false
+    const s = byIdAll.get(String(r.selection_ref))
+    const anc = ancestorIdsOf()
+    if ((rootId !== "" && (r.root === rootId || String(r.id) === rootId)) || (s !== undefined && ownSelection(s)) || anc.has(String(r.id)) || (typeof r.root === "string" && anc.has(r.root))) return true
+    if (r.role === "person" && r.root === undefined && rootId !== "" && [r.input_refs ?? []].flat().some((id) => { const ref = String(id); return ref === rootId || anc.has(ref) || byIdAll.get(ref)?.root === rootId || ownSelection(byIdAll.get(String(byIdAll.get(ref)?.selection_ref)) ?? ({ id: "" } as Row)) })) return true
+    return false
+  }
   const sharedOwner = (r: Row): boolean => r.role === SHAPE.OWNER && r.root == null && r.selection_ref == null
   const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && (ofRoot(r) || sharedOwner(r))) : []
   const citesInput = (r: Row): boolean => [r.input_refs].flat().some((id) => inputIds.includes(String(id)))
@@ -329,7 +375,12 @@ const make = async (p: Ask): Promise<Response> => {
   const namedNotShown = [...named].filter((id) => used.some((r) => r.id === id) && !fitted.has(id)).slice(0, 20)
 
   if (schema.rank_context === true) {
-    const remaining = used.filter((x) => !isInput(x) && !fitted.has(x.id)), shapes = [...new Set(remaining.map((r) => String(r.shape)))], score = new Map<string, number>()
+    const remaining = used.filter((x) => {
+      if (isInput(x) || fitted.has(x.id) || elsewhere(x)) return false
+      const s = byIdAll.get(String(x.selection_ref))
+      if (s !== undefined && elsewhere(s)) return false
+      return true
+    }), shapes = [...new Set(remaining.map((r) => String(r.shape)))], score = new Map<string, number>()
     if (shapes.length > 1) {
       const postAns = await records(SHAPE.POSTERIOR, { cells: shapes.map((s) => `context|${p.shape}|${s}`) }).catch(() => ({ ok: false, body: null }))
       const posts = postAns.ok ? (postAns.body as { posts?: unknown } | null)?.posts : undefined

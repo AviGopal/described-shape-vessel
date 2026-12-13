@@ -271,6 +271,10 @@ const make = async (p: Ask): Promise<Response> => {
     if (typeof c?.shape === "string" && typeof c.on === "string" && w[c.on] !== undefined) for (const r of used) if (r !== w && r.shape === c.shape && r[c.on] === w[c.on]) left.add(r.id)
   }
   used = used.filter((r) => !left.has(r.id))
+  if (hasCallAnswers) {
+    const answeredCallIds = new Set(used.filter((r) => r.shape !== "hop" && typeof r.call_id === "string" && r.call_id !== "").map((r) => String(r.call_id)))
+    used = used.filter((r) => r.shape !== "hop" || (r.phase === "ended" && (r.kind === "call" || r.kind === "run") && !answeredCallIds.has(String(r.call_id ?? ""))))
+  }
   const wantsOwnRequests = p.shape === "request" && wanted.some((x) => (typeof x === "string" ? x === "request" : typeof x === "object" && x !== null && (x as { shape?: unknown }).shape === "request"))
   const recentReqIds = wantsOwnRequests
     ? new Set(all.filter((r) => r.shape === "request" && !elsewhere(r)).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).slice(-8).map((r) => r.id))
@@ -405,6 +409,61 @@ const make = async (p: Ask): Promise<Response> => {
   })
   const read = looked.flatMap((a) => Array.isArray(a) ? a.filter((x): x is Row => typeof x?.id === "string" && typeof x?.shape === "string" && ([x.input_refs].flat().some((id) => inputIds.includes(String(id))) || ownerShown.includes(a))) : [])
   const cited = [...new Set([...seen, ...read].map((r) => r.id))], shown = seen.map(shownAs)
+  const scrubHex = (s: string): string => s.replace(/\b[0-9a-f]{64}\b/gi, "<id>")
+  const headTail = (v: unknown, max = 180): string | undefined => {
+    if (typeof v !== "string") return undefined
+    const c = scrubHex(v.trim().replace(/\s+/g, " "))
+    return !c ? undefined : c.length <= max ? c : `${c.slice(0, Math.floor(max * 0.6))} ... ${c.slice(-Math.floor(max * 0.35))}`
+  }
+  const priorSteps: Array<Record<string, unknown>> = []
+  if (wantsOwnRequests || hasCallAnswers) {
+    if (!hasCallAnswers) await rootOf()
+    const allAnsweredCallIds = new Set(all.filter((r) => r.shape !== "hop" && typeof r.call_id === "string" && r.call_id !== "").map((r) => String(r.call_id)))
+    const evicted = all
+      .filter((r) => !isInput(r) && !fitted.has(r.id) && ofRoot(r) && (answersOf?.(r) === true || (r.shape === "hop" && r.phase === "ended" && (r.kind === "call" || r.kind === "run") && !allAnsweredCallIds.has(String(r.call_id ?? ""))) || (r.shape === "failure" && r.role === "walk")))
+      .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))
+    const STEP_KEYS = ["command", "path", "repo", "start_line", "end_line", "pattern", "query", "symbol", "exit_code", "status", "kind", "reason", "ok", "passed", "pushed", "truncated", "cut", "bytes"] as const
+    const packed: Array<Record<string, unknown>> = []
+    let stepBytes = 0
+    for (let idx = evicted.length - 1; idx >= 0 && packed.length < 36; idx--) {
+      const r = evicted[idx]!
+      const sel = byIdAll.get(String(r.selection_ref)), req = sel?.from ? byIdAll.get(String(sel.from)) : (typeof r.request_ref === "string" ? byIdAll.get(r.request_ref) : undefined)
+      const ptr = (typeof req?.pointer === "object" && req.pointer !== null ? req.pointer : undefined) as Record<string, unknown> | undefined
+      const src = (r.shape === "hop" && typeof r.output === "object" && r.output !== null && !Array.isArray(r.output) ? r.output : r) as Record<string, unknown>
+      const entry: Record<string, unknown> = { seq: r.seq, shape: String(src.shape ?? r.shape) }
+      const callType = ptr?.type ?? r.pointer_type ?? r.call
+      if (typeof callType === "string" && callType !== "" && !/^[0-9a-f]{64}$/i.test(callType)) entry.call = callType
+      for (const k of STEP_KEYS) {
+        const val = src[k] !== undefined ? src[k] : (r[k] !== undefined ? r[k] : ptr?.[k])
+        if (typeof val === "number" || typeof val === "boolean") entry[k] = val
+        else if (typeof val === "string" && val !== "" && !/^[0-9a-f]{64}$/i.test(val)) entry[k] = scrubHex(val.slice(0, 140))
+      }
+      if (entry.path === undefined) {
+        const cwd = src.cwd ?? ptr?.cwd
+        if (typeof cwd === "string" && cwd !== "" && !/^[0-9a-f]{64}$/i.test(cwd)) entry.cwd = scrubHex(cwd.slice(0, 120))
+      }
+      const rawTxt = [src.stdout, src.stderr, src.content, src.text, src.body, src.start].find((x): x is string => typeof x === "string" && x.trim() !== "")
+      const pv = headTail(rawTxt, 180)
+      if (pv !== undefined) entry.preview = pv
+      const sz = JSON.stringify(entry).length + 1
+      if (stepBytes + sz > 4096) break
+      stepBytes += sz
+      packed.push(entry)
+    }
+    priorSteps.push(...packed.reverse())
+  }
+  const cutTails: Array<{ seq: unknown; shape: unknown; tail: string }> = []
+  if (hasCallAnswers) {
+    const rawTails: Array<{ seq: number; item: { seq: unknown; shape: unknown; tail: string } }> = []
+    for (let idx = 0; idx < seen.length; idx++) {
+      const r = seen[idx]!
+      if (isInput(r) || shown[idx]?.cut !== true) continue
+      const src = (r.shape === "hop" && typeof r.output === "object" && r.output !== null && !Array.isArray(r.output) ? r.output : r) as Record<string, unknown>
+      const longStr = [src.stdout, src.content, src.stderr, src.text, src.diff].find((x): x is string => typeof x === "string" && x.length > 400)
+      if (longStr !== undefined) rawTails.push({ seq: Number(r.seq ?? 0), item: { seq: r.seq, shape: r.shape, tail: scrubHex(longStr.slice(-600)) } })
+    }
+    for (const t of rawTails.sort((a, b) => a.seq - b.seq).slice(-4)) cutTails.push(t.item)
+  }
   let text = JSON.stringify({
     description: schema.description,
     ...(isInterpolate
@@ -419,6 +478,8 @@ const make = async (p: Ask): Promise<Response> => {
     inputs: shown,
     reads: looked,
     ...(omitted > 0 ? { omitted: `${omitted} older context rows are not shown` } : {}),
+    ...(priorSteps.length > 0 ? { prior_episode_steps: priorSteps } : {}),
+    ...(cutTails.length > 0 ? { cut_tails: cutTails } : {}),
     ...(namedNotShown.length > 0 ? { named_not_shown: `rows a shown refusal names that did not fit: ${namedNotShown.join(", ")}` } : {}),
     ...(notShownWhole.length > 0 ? { not_shown_whole: notShownWhole } : {}),
   })

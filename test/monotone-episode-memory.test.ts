@@ -179,4 +179,36 @@ describe("monotone episode memory, redundant-hop elimination, and cut_tails", ()
     expect(tails[0]!.tail).toContain("src/summary.ts:33: call_id ignored")
     expect(tails[0]!.tail).not.toContain(hex64)
   })
+
+  test("[MUST-FAIL] person r=0 outcome and stall warning survive >20 large reads even with low posterior", async () => {
+    const prevContext = schemas[0]!.context
+    schemas[0]!.context = [
+      { answers_a_call: true, keep: true },
+      { shape: "outcome", keep: true },
+      "request",
+      "failure",
+    ]
+    try {
+      const ask: Row = { id: "ask-grad", seq: 10, shape: "world_changed", role: "person", what: "fix feed" }
+      const sel: Row = { id: "sel-grad", seq: 90, shape: "selection", role: "walk", root: "ask-grad" }
+      const gradOut: Row = { id: "out-grad", seq: 11, shape: "outcome", role: "person", root: "ask-grad", r: 0, why: "wrong", note: "MUST_KEEP_GRADIENT", input_refs: ["ask-grad"] }
+      const stallWarn: Row = { id: "stall-grad", seq: 12, shape: "failure", kind: "stall", role: "walk", root: "ask-grad", reason: "no_progress", note: "MUST_KEEP_STALL", input_refs: ["ask-grad"] }
+      const reads: Row[] = Array.from({ length: 25 }, (_, i) => ({
+        id: `rd-${i}`, seq: 20 + i, shape: "codeReadResult", role: "walk", root: "ask-grad",
+        call_id: `cr-${i}`, path: `src/f${i}.ts`, content: "Z".repeat(750), input_refs: ["ask-grad"],
+      }))
+      const reqs: Row[] = Array.from({ length: 30 }, (_, i) => ({
+        id: `rq-${i}`, seq: 50 + i, shape: "request", role: "described", root: "ask-grad",
+        pointer: { type: "code_read", path: `src/f${i}.ts`, pad: "Q".repeat(120) }, input_refs: ["ask-grad"],
+      }))
+      storeRows = [ask, gradOut, stallWarn, ...reads, ...reqs, sel]
+      await invokeRequest(storeRows.map((r) => r.id), sel.id)
+
+      const shownIds = (lastPrompt!.inputs as Row[]).map((r) => r.id)
+      expect(shownIds).toContain("out-grad")
+      expect(shownIds).toContain("stall-grad")
+    } finally {
+      schemas[0]!.context = prevContext
+    }
+  })
 })

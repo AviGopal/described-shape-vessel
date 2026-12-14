@@ -369,7 +369,13 @@ const make = async (p: Ask): Promise<Response> => {
   const fill = (rs: Row[], cap: number, sort: (rs: Row[]) => Row[] = newestFirst): void => {
     for (const r of sort(rs)) { if (fitted.has(r.id)) continue; const size = JSON.stringify(shownAs(r)).length; if (spent + size <= cap) { spent += size; fitted.add(r.id) } }
   }
+  const isGradientRow = (r: Row): boolean =>
+    !isInput(r) && ofRoot(r) && (
+      ((r.shape === "outcome" || r.shape === "land_verdict") && (r.role === "person" || r.r === 0))
+      || (r.shape === "failure" && r.kind === "stall")
+    )
   const listed = (r: Row): number => wanted.findIndex((x) => matches(r, x, answersOf))
+  fill(used.filter(isGradientRow), Math.min(budget, Math.max(4096, Math.floor(budget * 0.25))))
   fill(kept, budget * share, (rs) => [...rs].sort((a, b) => (Number(sharedOwner(b)) - Number(sharedOwner(a))) || (listed(a) - listed(b)) || ((order.get(b.id) ?? 0) - (order.get(a.id) ?? 0))))
   fill(required, Math.min(budget, spent + budget * share))
   const naming = newestFirst(used.filter((r) => !isInput(r) && Array.isArray(r.against_refs) && r.against_refs.length > 0)).slice(0, 5)
@@ -420,9 +426,9 @@ const make = async (p: Ask): Promise<Response> => {
     if (!hasCallAnswers) await rootOf()
     const allAnsweredCallIds = new Set(all.filter((r) => r.shape !== "hop" && typeof r.call_id === "string" && r.call_id !== "").map((r) => String(r.call_id)))
     const evicted = all
-      .filter((r) => !isInput(r) && !fitted.has(r.id) && ofRoot(r) && (answersOf?.(r) === true || (r.shape === "hop" && r.phase === "ended" && (r.kind === "call" || r.kind === "run") && !allAnsweredCallIds.has(String(r.call_id ?? ""))) || (r.shape === "failure" && r.role === "walk")))
+      .filter((r) => !isInput(r) && !fitted.has(r.id) && ofRoot(r) && (answersOf?.(r) === true || (r.shape === "hop" && r.phase === "ended" && (r.kind === "call" || r.kind === "run") && !allAnsweredCallIds.has(String(r.call_id ?? ""))) || (r.shape === "failure" && r.role === "walk") || isGradientRow(r)))
       .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))
-    const STEP_KEYS = ["command", "path", "repo", "start_line", "end_line", "pattern", "query", "symbol", "exit_code", "status", "kind", "reason", "ok", "passed", "pushed", "truncated", "cut", "bytes"] as const
+    const STEP_KEYS = ["command", "path", "repo", "start_line", "end_line", "pattern", "query", "symbol", "exit_code", "status", "kind", "reason", "r", "why", "note", "ok", "passed", "pushed", "truncated", "cut", "bytes"] as const
     const packed: Array<Record<string, unknown>> = []
     let stepBytes = 0
     for (let idx = evicted.length - 1; idx >= 0 && packed.length < 36; idx--) {
@@ -442,7 +448,7 @@ const make = async (p: Ask): Promise<Response> => {
         const cwd = src.cwd ?? ptr?.cwd
         if (typeof cwd === "string" && cwd !== "" && !/^[0-9a-f]{64}$/i.test(cwd)) entry.cwd = scrubHex(cwd.slice(0, 120))
       }
-      const rawTxt = [src.stdout, src.stderr, src.content, src.text, src.body, src.start].find((x): x is string => typeof x === "string" && x.trim() !== "")
+      const rawTxt = [src.stdout, src.stderr, src.content, src.text, src.body, src.start, src.note, src.why].find((x): x is string => typeof x === "string" && x.trim() !== "")
       const pv = headTail(rawTxt, 180)
       if (pv !== undefined) entry.preview = pv
       const sz = JSON.stringify(entry).length + 1

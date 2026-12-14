@@ -9,6 +9,7 @@ let storeRows: Row[] = []
 let schemas: Row[] = []
 let channels: Row[] = []
 let lastPrompt: Record<string, any> | null = null
+let nextLlmContent: string | null = null
 let discovery: Fake
 let identity: Fake
 let vessel: ReturnType<typeof run>
@@ -30,7 +31,9 @@ const resolve = (p: Row): Response => {
   if (p.type === "shapeDescriptions") return Response.json({ content: { shape_descriptions: {} } })
   if (p.type === "llm_completion") {
     lastPrompt = JSON.parse(String(p.prompt ?? "{}"))
-    return Response.json({ content: JSON.stringify({ none: "done" }), model: "m1" })
+    const content = nextLlmContent ?? JSON.stringify({ none: "done" })
+    nextLlmContent = null
+    return Response.json({ content, model: "m1" })
   }
   if (p.type === "record_write") return Response.json({ id: "w-out", ...(p.row as object) })
   return Response.json({ error: "Not found" }, { status: 404 })
@@ -210,5 +213,23 @@ describe("monotone episode memory, redundant-hop elimination, and cut_tails", ()
     } finally {
       schemas[0]!.context = prevContext
     }
+  })
+
+  test("[MUST-FAIL] produce(request) refuses non-callable pointer.type=request with 422 schema error", async () => {
+    const ask: Row = { id: "ask-bad-ptr", seq: 10, shape: "world_changed", role: "person", what: "check" }
+    const sel: Row = { id: "sel-bad-ptr", seq: 11, shape: "selection", role: "walk", root: "ask-bad-ptr" }
+    storeRows = [ask, sel]
+    nextLlmContent = JSON.stringify({ pointer: { type: "request", target: "foo" }, why: "bad" })
+    const res = await fetch(`http://127.0.0.1:${port}/v2/impulses/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `ApiKey ${NODE_KEY}` },
+      body: JSON.stringify({
+        impulse: { pointer: { type: "request", shape: "request", via_ref: "ch1", input_refs: [ask.id, sel.id], selection_ref: sel.id, call_id: "c-bad-ptr" } },
+      }),
+    })
+    expect(res.status).toBe(422)
+    const body = (await res.json()) as { failure?: { refused?: string; body?: string } }
+    expect(body.failure?.refused).toBe("schema")
+    expect(String(body.failure?.body ?? "")).toContain("not a callable tool shape")
   })
 })

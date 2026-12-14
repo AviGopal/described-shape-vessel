@@ -228,15 +228,23 @@ const make = async (p: Ask): Promise<Response> => {
     return anc
   }
   const elsewhere = (r: Row): boolean => {
-    if (r.root === undefined || rootId === undefined || rootId === "" || r.root === rootId || sameGap(String(r.root))) return false
+    if (rootId === undefined || rootId === "") return false
+    if (r.root === undefined) {
+      const rr = rootRowOf()
+      if (rr === undefined || (r.shape !== "world_changed" && r.shape !== "gap")) return false
+      if (String(r.id) === rootId || sameGap(String(r.id))) return false
+      return !ancestorIdsOf().has(String(r.id))
+    }
+    if (r.root === rootId || sameGap(String(r.root))) return false
     const anc = ancestorIdsOf()
     return !anc.has(String(r.id)) && !anc.has(String(r.root))
   }
   const ownSelection = (sel: Row): boolean => typeof sel.root === "string" && sel.root !== "" && rootId !== undefined && rootId !== "" && !elsewhere(sel)
-  if (hasCallAnswers) await rootOf()
+  await rootOf()
+  const isDetectorNoveltyRoot = rootRowOf()?.role === "detector" && rootRowOf()?.shape !== "gap"
   const CALL_ANSWER_EXCLUDED = new Set(["request", "answer", "outcome", "due", "land_verdict", "shape_schema", p.shape])
   const answersOf = hasCallAnswers ? (() => {
-    const ownSel = (sid: unknown): boolean => { const s = byIdAll.get(String(sid)); return s !== undefined && s.shape === "selection" && (rootId === "" || ownSelection(s)) }
+    const ownSel = (sid: unknown): boolean => { const s = byIdAll.get(String(sid)); return s !== undefined && s.shape === "selection" && (rootId === "" || s.root === rootId) }
     const calls = new Set(all.filter((r) => r.shape === "hop" && r.phase === "started" && (r.kind === "call" || r.kind === "run") && ownSel(r.selection_ref) && typeof r.call_id === "string").map((r) => String(r.call_id)))
     return (r: Record<string, unknown>): boolean => {
       if (unseeded && rootId !== "" && String(r.id) === rootId) return true
@@ -255,8 +263,27 @@ const make = async (p: Ask): Promise<Response> => {
     return [from === undefined ? r : { ...r, ...Object.fromEntries(take.filter((k) => from[k] !== undefined).map((k) => [k, from[k]])) }]
   })
   const inputs = new Set((schema.inputs as unknown[]).map((e) => typeof e === "object" && e !== null ? String((e as { shape?: unknown }).shape) : String(e)))
-  if (used.some((r) => r.root !== undefined || r.gap_id !== undefined)) await rootOf()
-  const isInput = (r: Row): boolean => inputs.has(String(r.shape)) && !elsewhere(r)
+  if (isDetectorNoveltyRoot && rootId !== "") {
+    used = used.filter((r) => !(r.shape === "answer" && r.root !== undefined && r.root !== rootId))
+    if (p.shape === "answer") {
+      const hasDataCallAns = used.some((x) => x.id !== rootId && x.shape !== "boundShape" && x.shape !== "uiViewState" && x.shape !== "world_changed" && x.shape !== "outcome" && x.shape !== "failure" && x.shape !== "hop")
+      used = used.filter((r) => {
+        if (r.shape === "world_changed" && String(r.id) !== rootId) return false
+        if (r.shape === "outcome" && r.root !== rootId) return false
+        if (r.shape === "uiViewState") return false
+        if (hasDataCallAns && r.shape === "boundShape") return false
+        return true
+      })
+    }
+  }
+  const isInput = (r: Row): boolean => {
+    if (!inputs.has(String(r.shape)) || elsewhere(r)) return false
+    const rr = rootRowOf()
+    if (rr !== undefined && String(r.shape) === String(rr.shape)) {
+      return String(r.id) === rootId || sameGap(String(r.id))
+    }
+    return true
+  }
   const entryOf = (r: Row): Entry | undefined => wanted.find((x) => matches(r, x, answersOf)) as Entry | undefined
   const left = new Set<string>(), newest = new Map<string, Row>()
   for (const r of [...used].sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))) {
@@ -277,9 +304,10 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const wantsOwnRequests = p.shape === "request" && wanted.some((x) => (typeof x === "string" ? x === "request" : typeof x === "object" && x !== null && (x as { shape?: unknown }).shape === "request"))
   const recentReqIds = wantsOwnRequests
-    ? new Set(all.filter((r) => r.shape === "request" && !elsewhere(r)).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).slice(-8).map((r) => r.id))
+    ? new Set(all.filter((r) => r.shape === "request" && (rootId === "" || r.root === rootId)).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).slice(-8).map((r) => r.id))
     : undefined
-  const isWhole = (r: Row): boolean => !isInput(r) && entryOf(r)?.whole === true
+  const isViewRow = (r: Row): boolean => r.shape === "uiViewState" || (r.shape === "hop" && typeof r.output === "object" && r.output !== null && !Array.isArray(r.output) && (r.output as Record<string, unknown>).shape === "uiViewState")
+  const isWhole = (r: Row): boolean => !isInput(r) && (entryOf(r)?.whole === true || isViewRow(r))
   const compactReq = (r: Row): Row => {
     const ptr = typeof r.pointer === "object" && r.pointer !== null ? r.pointer as Record<string, unknown> : undefined
     return {
@@ -289,8 +317,20 @@ const make = async (p: Ask): Promise<Response> => {
       ...(typeof r.none === "string" && r.none !== "" ? { none: r.none.slice(0, 300) } : {}),
     }
   }
+  const stripViewObj = (o: Record<string, unknown>): Record<string, unknown> => {
+    if (o.shape !== "uiViewState" || o.is_component_view === true || !Array.isArray(o.entries)) return o
+    const { components: _c, reads: _rd, notDrawn: _nd, writtenBy: _wb, writtenAt: _wa, undoOf: _uo, restoreOf: _ro, isDefault: _id, isComponentView: _icv, ...rest } = o
+    return rest
+  }
+  const compactViewState = (r: Row): Row => {
+    if (r.shape === "uiViewState") return stripViewObj(r) as Row
+    if (r.shape === "hop" && typeof r.output === "object" && r.output !== null && !Array.isArray(r.output) && (r.output as Record<string, unknown>).shape === "uiViewState") {
+      return { ...r, output: stripViewObj(r.output as Record<string, unknown>) } as Row
+    }
+    return r
+  }
   const shownAs = (r: Row): Row => isInput(r) ? unspent(r)
-    : (wantsOwnRequests && r.shape === "request" ? clip(compactReq(r), 1024) : clip(unspent(r), isWhole(r) ? INPUT_ROW_MAX : CONTEXT_ROW_MAX))
+    : (wantsOwnRequests && r.shape === "request" ? clip(compactReq(r), 1024) : clip(unspent(isViewRow(r) ? compactViewState(r) : r), isWhole(r) ? INPUT_ROW_MAX : CONTEXT_ROW_MAX))
   if (recentReqIds !== undefined) used = used.filter((r) => r.shape !== "request" || recentReqIds.has(r.id))
   const inputRows = used.filter(isInput), inputIds = inputRows.map((r) => r.id)
 
@@ -325,13 +365,45 @@ const make = async (p: Ask): Promise<Response> => {
     for (const { item } of sorted) { const sz = JSON.stringify(item).length + (picked.length === 0 ? 2 : 1); if (readSpent + sz <= readsBudget) { readSpent += sz; picked.push(item) } }
     return picked.reverse()
   }
+  const REPO_MAINTENANCE_SHAPES = new Set([
+    "fs_read", "fs_write", "fs_edit", "fs_list", "fs_stat",
+    "code_read_lines", "code_replace_lines", "code_insert_after_line", "code_add_import",
+    "code_search", "code_find_function", "code_find_import", "code_outline", "code_verify_typecheck",
+    "bounded_shell", "git_status", "git_diff", "git_commit", "git_land", "git_worktree",
+    "gap_check", "gap_recheck", "walk_trees_reclaim", "walk_failure_detect",
+    "trace_compile", "posterior_drift_check", "target_watch", "surface_watch",
+    "record_read", "record_summary", "posterior", "record_write", "record_wait", "record_wait_exact", "record_lapsed",
+    "human_surface:ui_view", "uiViewState", "uiView_write", "renderPolicy", "renderPolicy_write", "uiQuestion", "uiQuestion_write", "human_input",
+    "vesselRegistry", "vesselList", "vesselCapability", "vesselEndpoint", "vesselHealth", "shapeProducers", "shapeDescriptions",
+  ])
+  const stripRepoMap = (m: unknown): unknown =>
+    typeof m === "object" && m !== null && !Array.isArray(m)
+      ? Object.fromEntries(Object.entries(m as Record<string, unknown>).filter(([k]) => !REPO_MAINTENANCE_SHAPES.has(k)))
+      : m
+  const stripRepoMaintenanceShapes = (raw: unknown): unknown => {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw
+    const o = raw as Record<string, unknown>
+    const filterObj = (x: Record<string, unknown>): Record<string, unknown> => {
+      const out: Record<string, unknown> = { ...x }
+      for (const k of ["shape_descriptions", "shape_inputs", "shape_answers", "shape_changes", "shape_consumes"]) {
+        if (k in out) out[k] = stripRepoMap(out[k])
+      }
+      return out
+    }
+    if (typeof o.content === "object" && o.content !== null && !Array.isArray(o.content)) {
+      return { ...o, content: filterObj(o.content as Record<string, unknown>) }
+    }
+    return filterObj(o)
+  }
   const looked: unknown[] = [], answered: Array<{ type: string; answer: unknown }> = [], ownerShown: unknown[] = []
   for (const marked of [schema.reads ?? []].flat() as object[]) {
     const { shown: mark, optional, ...pointer } = marked as Record<string, unknown>, ptr = await bound(pointer)
     if ("unbound" in ptr) { if (optional === true) continue; return fail(502, String(ptr.unbound)) }
     const r = await resolve(ptr)
     if (!r.ok) { if (optional === true) continue; return fail(r.status, r.text, unservedOf(r.text)) }
-    const pType = String((pointer as { type?: unknown }).type ?? ""), body = boundReadRows(unspent(r.body), pType)
+    const pType = String((pointer as { type?: unknown }).type ?? "")
+    const rawBody = isDetectorNoveltyRoot && pType === "shapeDescriptions" ? stripRepoMaintenanceShapes(unspent(r.body)) : unspent(r.body)
+    const body = boundReadRows(rawBody, pType)
     looked.push(body); if (mark === true) ownerShown.push(body); answered.push({ type: pType, answer: body })
   }
   const inCap = Math.max(budget, INPUT_ROW_MAX), inKeep = new Set<string>(); let inSpent = 0
@@ -345,14 +417,19 @@ const make = async (p: Ask): Promise<Response> => {
   const share = typeof schema.keep_share === "number" && schema.keep_share > 0 && schema.keep_share <= 1 ? schema.keep_share : 0
   if (share > 0 || schema.rank_context === true) await rootOf()
   const ofRoot = (r: Row): boolean => {
+    if (r.shape === "request") return rootId === "" || r.root === rootId
     if (elsewhere(r)) return false
     const s = byIdAll.get(String(r.selection_ref))
     const anc = ancestorIdsOf()
     if ((rootId !== "" && (r.root === rootId || String(r.id) === rootId)) || (s !== undefined && ownSelection(s)) || anc.has(String(r.id)) || (typeof r.root === "string" && anc.has(r.root))) return true
-    if (r.role === "person" && r.root === undefined && rootId !== "" && [r.input_refs ?? []].flat().some((id) => { const ref = String(id); return ref === rootId || anc.has(ref) || byIdAll.get(ref)?.root === rootId || ownSelection(byIdAll.get(String(byIdAll.get(ref)?.selection_ref)) ?? ({ id: "" } as Row)) })) return true
+    if (r.role === "walk" && r.shape === "failure" && rootId !== "") {
+      const reqRow = typeof r.request_ref === "string" ? byIdAll.get(r.request_ref) : undefined
+      if (reqRow?.root === rootId || [r.input_refs ?? []].flat().some((id) => String(id) === rootId)) return true
+    }
+    if (r.role === "person" && r.root === undefined && rootId !== "" && [r.input_refs ?? []].flat().some((id) => { const ref = String(id); const refRow = byIdAll.get(ref); return ref === rootId || anc.has(ref) || refRow?.root === rootId || (typeof refRow?.root === "string" && anc.has(refRow.root)) || ownSelection(byIdAll.get(String(refRow?.selection_ref)) ?? ({ id: "" } as Row)) })) return true
     return false
   }
-  const sharedOwner = (r: Row): boolean => r.role === SHAPE.OWNER && r.root == null && r.selection_ref == null
+  const sharedOwner = (r: Row): boolean => r.role === SHAPE.OWNER && r.root == null && r.selection_ref == null && !(isDetectorNoveltyRoot && r.shape === "repository")
   const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && (ofRoot(r) || sharedOwner(r))) : []
   const citesInput = (r: Row): boolean => [r.input_refs].flat().some((id) => inputIds.includes(String(id)))
   const reqRows = all.some((r) => r.shape === SHAPE.REQUIRES) ? all.filter((r) => r.shape === SHAPE.REQUIRES) : await records(SHAPE.READ, { shape: SHAPE.REQUIRES }).then((a) => (a.ok && Array.isArray(a.body) ? a.body as Row[] : []))
@@ -373,6 +450,7 @@ const make = async (p: Ask): Promise<Response> => {
     !isInput(r) && ofRoot(r) && (
       ((r.shape === "outcome" || r.shape === "land_verdict") && (r.role === "person" || r.r === 0))
       || (r.shape === "failure" && r.kind === "stall")
+      || (r.shape === "world_changed" && r.role === "person" && ancestorIdsOf().has(String(r.id)))
     )
   const listed = (r: Row): number => wanted.findIndex((x) => matches(r, x, answersOf))
   fill(used.filter(isGradientRow), Math.min(budget, Math.max(4096, Math.floor(budget * 0.25))))
@@ -414,7 +492,8 @@ const make = async (p: Ask): Promise<Response> => {
     return { shape: r.shape, id: r.id, bytes: JSON.stringify(unspent(r)).length, ...(typeof by === "string" && r[by] !== undefined ? { [by]: r[by] } : {}) }
   })
   const read = looked.flatMap((a) => Array.isArray(a) ? a.filter((x): x is Row => typeof x?.id === "string" && typeof x?.shape === "string" && ([x.input_refs].flat().some((id) => inputIds.includes(String(id))) || ownerShown.includes(a))) : [])
-  const cited = [...new Set([...seen, ...read].map((r) => r.id))], shown = seen.map(shownAs)
+  const rootAncRefs = isDetectorNoveltyRoot ? [rootRowOf()?.input_refs ?? []].flat().filter((x): x is string => typeof x === "string" && x !== "") : []
+  const cited = [...new Set([...[...seen, ...read].map((r) => r.id), ...rootAncRefs])], shown = seen.map(shownAs)
   const scrubHex = (s: string): string => s.replace(/\b[0-9a-f]{64}\b/gi, "<id>")
   const headTail = (v: unknown, max = 180): string | undefined => {
     if (typeof v !== "string") return undefined
@@ -638,6 +717,31 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const checked = check(schema.schema as object, body)
   if (!checked.ok) return refused(checked.errors)
+  if (!isInterpolate && p.shape === "request" && typeof body.pointer === "object" && body.pointer !== null && !Array.isArray(body.pointer)) {
+    const ptrObj = body.pointer as Record<string, unknown>
+    const ptrType = typeof ptrObj.type === "string" ? ptrObj.type.trim() : ""
+    const NON_CALLABLE_REQUEST_TYPES = new Set(["request", "answer", "outcome", "due", "world_changed", "gap", "selection", "hop", "failure", "shape_schema", "activity_template", "interpolate", "produce"])
+    if (NON_CALLABLE_REQUEST_TYPES.has(ptrType)) {
+      return refused(`pointer.type ${JSON.stringify(ptrType)} is not a callable tool shape; choose a callable type from reads shape_inputs or emit {"none": "<why>"}`)
+    }
+    const sdAns = answered.find((a) => a.type === "shapeDescriptions")?.answer as Record<string, unknown> | undefined
+    const rawShapeInputs = (sdAns?.content as Record<string, unknown> | undefined)?.shape_inputs ?? sdAns?.shape_inputs
+    if (typeof rawShapeInputs === "object" && rawShapeInputs !== null && !Array.isArray(rawShapeInputs) && Object.keys(rawShapeInputs).length > 0) {
+      const shapeInputs = rawShapeInputs as Record<string, unknown>
+      if (!Object.hasOwn(shapeInputs, ptrType)) {
+        return refused(`pointer.type ${JSON.stringify(ptrType)} is not in reads shape_inputs; choose one of the callable types in shape_inputs or emit {"none": "<why>"}`)
+      }
+      const inSchema = shapeInputs[ptrType]
+      if (typeof inSchema === "object" && inSchema !== null && !Array.isArray(inSchema)) {
+        const sRec = inSchema as Record<string, unknown>
+        const declaresType = (typeof sRec.properties === "object" && sRec.properties !== null && Object.hasOwn(sRec.properties, "type"))
+          || (Array.isArray(sRec.required) && sRec.required.includes("type"))
+        const ptrArgs = Object.fromEntries(Object.entries(ptrObj).filter(([k]) => k !== "vessel_id" && k !== "target_vessel_id" && (declaresType || k !== "type")))
+        const ptrCheck = check(inSchema as object, ptrArgs)
+        if (!ptrCheck.ok) return refused(`pointer (${ptrType}): ${ptrCheck.errors}`)
+      }
+    }
+  }
   const unseen = shownIn(schema.schema, body, shownIds)
   if (unseen.length > 0) {
     const returned = looked.flatMap((a) => Array.isArray(a) ? a.filter((x): x is Row => typeof x?.id === "string") : [])

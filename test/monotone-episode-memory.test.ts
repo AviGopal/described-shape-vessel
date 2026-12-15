@@ -232,4 +232,12 @@ describe("monotone episode memory, redundant-hop elimination, and cut_tails", ()
     expect(body.failure?.refused).toBe("schema")
     expect(String(body.failure?.body ?? "")).toContain("not a callable tool shape")
   })
+
+  test("[MUST-FAIL] anti-cheating: produce.ts has zero REPO_MAINTENANCE_SHAPES blocklist and filters shapeDescriptions via declared x-requires-any", async () => {
+    const { readFileSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    const src = readFileSync(join(import.meta.dir, "..", "src", "produce.ts"), "utf8")
+    expect(src).not.toContain("REPO_MAINTENANCE_SHAPES")
+    expect(src).not.toContain("stripRepoMaintenanceShapes")
+  })
 })

@@ -365,31 +365,48 @@ const make = async (p: Ask): Promise<Response> => {
     for (const { item } of sorted) { const sz = JSON.stringify(item).length + (picked.length === 0 ? 2 : 1); if (readSpent + sz <= readsBudget) { readSpent += sz; picked.push(item) } }
     return picked.reverse()
   }
-  const REPO_MAINTENANCE_SHAPES = new Set([
-    "fs_read", "fs_write", "fs_edit", "fs_list", "fs_stat",
-    "code_read_lines", "code_replace_lines", "code_insert_after_line", "code_add_import",
-    "code_search", "code_find_function", "code_find_import", "code_outline", "code_verify_typecheck",
-    "bounded_shell", "git_status", "git_diff", "git_commit", "git_land", "git_worktree",
-    "gap_check", "gap_recheck", "walk_trees_reclaim", "walk_failure_detect",
-    "trace_compile", "posterior_drift_check", "target_watch", "surface_watch",
-    "record_read", "record_summary", "posterior", "record_write", "record_wait", "record_wait_exact", "record_lapsed",
-    "human_surface:ui_view", "uiViewState", "uiView_write", "renderPolicy", "renderPolicy_write", "uiQuestion", "uiQuestion_write", "human_input",
-    "vesselRegistry", "vesselList", "vesselCapability", "vesselEndpoint", "vesselHealth", "shapeProducers", "shapeDescriptions",
-  ])
-  const stripRepoMap = (m: unknown): unknown =>
-    typeof m === "object" && m !== null && !Array.isArray(m)
-      ? Object.fromEntries(Object.entries(m as Record<string, unknown>).filter(([k]) => !REPO_MAINTENANCE_SHAPES.has(k)))
-      : m
-  const stripRepoMaintenanceShapes = (raw: unknown): unknown => {
+  const episodeScopeRows = (): Row[] => used.filter((r) => isInput(r) || (rootId !== "" && (r.root === rootId || String(r.id) === rootId)))
+  const scopeAllows = (schemaObj: unknown, epRows: Row[]): boolean => {
+    const reqAny = typeof schemaObj === "object" && schemaObj !== null ? (schemaObj as Record<string, unknown>)["x-requires-any"] : undefined
+    if (!Array.isArray(reqAny) || reqAny.length === 0) return true
+    const rr = rootRowOf()
+    return reqAny.some((raw) => {
+      if (typeof raw !== "object" || raw === null) return false
+      const c = raw as { shape?: unknown; role?: unknown }
+      if (typeof c.shape !== "string") {
+        return typeof c.role === "string" && (rr?.role === c.role || inputRows.some((x) => x.role === c.role))
+      }
+      return epRows.some((x) =>
+        x.shape === c.shape && (typeof c.role !== "string" || x.role === c.role),
+      )
+    })
+  }
+  const stripMetaKeys = (schemaObj: unknown): unknown => {
+    if (typeof schemaObj !== "object" || schemaObj === null || Array.isArray(schemaObj)) return schemaObj
+    return Object.fromEntries(Object.entries(schemaObj as Record<string, unknown>).filter(([k]) => !k.startsWith("x-requires") && k !== "x-mutates" && k !== "x-pure-read" && k !== "x-introspection"))
+  }
+  const filterDescriptionsByDeclaredScope = (raw: unknown): unknown => {
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw
-    const o = raw as Record<string, unknown>
+    const epRows = episodeScopeRows()
     const filterObj = (x: Record<string, unknown>): Record<string, unknown> => {
+      const inputsMap = typeof x.shape_inputs === "object" && x.shape_inputs !== null && !Array.isArray(x.shape_inputs)
+        ? (x.shape_inputs as Record<string, unknown>) : undefined
+      if (!inputsMap) return x
+      const blocked = new Set(Object.entries(inputsMap).filter(([, sc]) => !scopeAllows(sc, epRows)).map(([k]) => k))
       const out: Record<string, unknown> = { ...x }
       for (const k of ["shape_descriptions", "shape_inputs", "shape_answers", "shape_changes", "shape_consumes"]) {
-        if (k in out) out[k] = stripRepoMap(out[k])
+        const m = out[k]
+        if (typeof m === "object" && m !== null && !Array.isArray(m)) {
+          out[k] = Object.fromEntries(
+            Object.entries(m as Record<string, unknown>)
+              .filter(([name]) => !blocked.has(name))
+              .map(([name, val]) => [name, k === "shape_inputs" ? stripMetaKeys(val) : val]),
+          )
+        }
       }
       return out
     }
+    const o = raw as Record<string, unknown>
     if (typeof o.content === "object" && o.content !== null && !Array.isArray(o.content)) {
       return { ...o, content: filterObj(o.content as Record<string, unknown>) }
     }
@@ -402,7 +419,7 @@ const make = async (p: Ask): Promise<Response> => {
     const r = await resolve(ptr)
     if (!r.ok) { if (optional === true) continue; return fail(r.status, r.text, unservedOf(r.text)) }
     const pType = String((pointer as { type?: unknown }).type ?? "")
-    const rawBody = isDetectorNoveltyRoot && pType === "shapeDescriptions" ? stripRepoMaintenanceShapes(unspent(r.body)) : unspent(r.body)
+    const rawBody = pType === "shapeDescriptions" ? filterDescriptionsByDeclaredScope(unspent(r.body)) : unspent(r.body)
     const body = boundReadRows(rawBody, pType)
     looked.push(body); if (mark === true) ownerShown.push(body); answered.push({ type: pType, answer: body })
   }
@@ -429,7 +446,8 @@ const make = async (p: Ask): Promise<Response> => {
     if (r.role === "person" && r.root === undefined && rootId !== "" && [r.input_refs ?? []].flat().some((id) => { const ref = String(id); const refRow = byIdAll.get(ref); return ref === rootId || anc.has(ref) || refRow?.root === rootId || (typeof refRow?.root === "string" && anc.has(refRow.root)) || ownSelection(byIdAll.get(String(refRow?.selection_ref)) ?? ({ id: "" } as Row)) })) return true
     return false
   }
-  const sharedOwner = (r: Row): boolean => r.role === SHAPE.OWNER && r.root == null && r.selection_ref == null && !(isDetectorNoveltyRoot && r.shape === "repository")
+  const hasRepoAudience = used.some((x) => (isInput(x) || ofRoot(x)) && (x.shape === "gap" || x.role === "person" || x.role === "owner"))
+  const sharedOwner = (r: Row): boolean => r.role === SHAPE.OWNER && r.root == null && r.selection_ref == null && (r.shape !== "repository" || hasRepoAudience)
   const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && (ofRoot(r) || sharedOwner(r))) : []
   const citesInput = (r: Row): boolean => [r.input_refs].flat().some((id) => inputIds.includes(String(id)))
   const reqRows = all.some((r) => r.shape === SHAPE.REQUIRES) ? all.filter((r) => r.shape === SHAPE.REQUIRES) : await records(SHAPE.READ, { shape: SHAPE.REQUIRES }).then((a) => (a.ok && Array.isArray(a.body) ? a.body as Row[] : []))

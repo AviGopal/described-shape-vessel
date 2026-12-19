@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { type Fake, fake, freePort, healthy, run, until } from "./harness"
+
+const NODE_KEY = "node-key-prompt-diet-test"
+type Row = Record<string, any>
+
+let schemas: Row[] = []
+let channels: Row[] = []
+let storeRows: Row[] = []
+let posteriorHandler: (cells: string[]) => Response = () => Response.json({ posts: [] })
+let shapeDescPayload: Record<string, unknown> = {}
+let conceptSearchPayload: Record<string, unknown> = {}
+let lastPrompt: Record<string, any> | null = null
+let lastWrittenRow: Record<string, any> | null = null
+let llmContent = JSON.stringify({ text: "ok" })
+
+let discovery: Fake
+let identity: Fake
+let port: number
+let vessel: ReturnType<typeof run>
+
+const resolve = (p: Row): Response => {
+  if (p.type === "record_read" && p.shape === "shape_schema") {
+    const target = p.where?.target
+    return Response.json(target ? schemas.filter((s) => s.target === target) : schemas)
+  }
+  if (p.type === "record_read" && p.shape === "shape_description") return Response.json([])
+  if (p.type === "record_read" && p.shape === "requires") return Response.json([])
+  if (p.type === "record_read" && p.shape === "channel") {
+    return Response.json(channels.filter((c) => (p.ids as string[]).includes(c.id)))
+  }
+  if (p.type === "record_read") {
+    return Response.json(storeRows.filter((r) => (p.ids as string[]).includes(r.id)))
+  }
+  if (p.type === "posterior") {
+    const cells = Array.isArray(p.cells) ? p.cells.map(String) : []
+    return posteriorHandler(cells)
+  }
+  if (p.type === "shapeDescriptions") {
+    return Response.json(shapeDescPayload)
+  }
+  if (p.type === "conceptSearch") {
+    return Response.json(conceptSearchPayload)
+  }
+  if (p.type === "llm_completion") {
+    lastPrompt = JSON.parse(String(p.prompt ?? "{}"))
+    return Response.json({ content: llmContent, model: "model-served" })
+  }
+  if (p.type === "record_write") {
+    lastWrittenRow = { ...p.row, id: "row-written", writer: p.writer, role: p.role }
+    return Response.json(lastWrittenRow)
+  }
+  return Response.json({ error: "Not found" }, { status: 404 })
+}
+
+const callProduce = async (more: Row = {}) => {
+  const r = await fetch(`http://127.0.0.1:${port}/v2/impulses/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `ApiKey ${NODE_KEY}` },
+    body: JSON.stringify({
+      impulse: {
+        pointer: {
+          type: "answer",
+          shape: "answer",
+          via_ref: "ch1",
+          input_refs: [],
+          selection_ref: "sel-1",
+          call_id: "call-1",
+          ...more,
+        },
+      },
+    }),
+  })
+  return { status: r.status, body: (await r.json()) as any }
+}
+
+beforeAll(async () => {
+  schemas = [{
+    shape: "shape_schema", id: "s-boot", target: "answer", description: "answer",
+    inputs: ["world_changed"], context: [{ answers_a_call: true }],
+    schema: { type: "object", required: ["text"], properties: { text: { type: "string" }, uses: { type: "array", items: { type: "string", "x-shown": "drop" } } } },
+  }]
+  discovery = fake((path, body) => {
+    if (path === "/resolve") return resolve(body.pointer)
+    return Response.json(path === "/heartbeat" ? { nextHeartbeatMs: 600000 } : { ok: true })
+  })
+  identity = fake(() => Response.json({ success: false }, { status: 401 }))
+  port = freePort()
+  vessel = run("src/index.ts", {
+    DESCRIBED_VESSEL_ID: "described-prompt-diet-test",
+    DESCRIBED_PORT: String(port),
+    DISCOVERY_URL: discovery.url,
+    DESCRIBED_ENDPOINT: `http://127.0.0.1:${port}`,
+    IDENTITY_VESSEL_URL: identity.url,
+    METABOB_API_KEY: NODE_KEY,
+  })
+  await healthy(port)
+  await until(() => discovery.seen.some((s) => s.path === "/register"), "/register")
+})
+
+afterAll(() => {
+  vessel?.kill()
+  discovery?.stop()
+  identity?.stop()
+})
+
+beforeEach(() => {
+  lastPrompt = null
+  lastWrittenRow = null
+  llmContent = JSON.stringify({ text: "ok" })
+  posteriorHandler = () => Response.json({ posts: [] })
+  shapeDescPayload = {}
+  conceptSearchPayload = {}
+  channels = [{
+    shape: "channel", id: "ch1",
+    calls: [{ pointer: { type: "llm_completion", model: "model-asked" }, input_field: "prompt", output_field: "content", producer_field: "model" }],
+  }]
+  storeRows = []
+})
+
+describe("Stage 1 prompt diet and conceptSearch uses attribution", () => {
+  test("[MUST-FAIL] declared: true shapeDescriptions filters shape_descriptions to callable shape_inputs keys and strips data_shapes/shape_producers", async () => {
+    schemas = [{
+      shape: "shape_schema", id: "s-req", target: "request", description: "request",
+      inputs: ["world_changed"], context: [],
+      reads: [{ type: "shapeDescriptions", declared: true }],
+      schema: { type: "object", properties: { pointer: { type: "object" }, none: { type: "string" } } },
+    }]
+    shapeDescPayload = {
+      content: {
+        shape_inputs: { fs_read: { type: "object", properties: { path: { type: "string" } } } },
+        shape_descriptions: { fs_read: "read file", boundedShellResult: "huge non-callable output shape", codeAddImportResult: "another output shape" },
+        shape_answers: { fs_read: "fileContent", boundedShellResult: "unused" },
+        data_shapes: { boundedShellResult: { huge: true } },
+        shape_producers: { boundedShellResult: ["local-tools"] },
+      },
+    }
+    storeRows = [
+      { id: "sel-1", seq: 1, shape: "selection", role: "walk", root: "wc-1" },
+      { id: "wc-1", seq: 2, shape: "world_changed", role: "person", what: "check file" },
+    ]
+    llmContent = JSON.stringify({ none: "just testing" })
+
+    const res = await callProduce({ type: "request", shape: "request", input_refs: ["sel-1", "wc-1"] })
+    expect(res.status).toBe(200)
+    const sd = lastPrompt?.reads?.[0]?.content
+    expect(Object.keys(sd.shape_descriptions)).toEqual(["fs_read"])
+    expect(sd.data_shapes).toBeUndefined()
+    expect(sd.shape_producers).toBeUndefined()
+  })
+
+  test("[MUST-FAIL] transient answers_a_call rows are capped at newest 6 full rows with older steps flowing into prior_episode_steps", async () => {
+    schemas = [{
+      shape: "shape_schema", id: "s-ans", target: "answer", description: "answer",
+      inputs: ["world_changed"], context: [{ answers_a_call: true, keep: true }], keep_share: 0.5,
+      schema: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
+    }]
+    storeRows = [
+      { id: "sel-1", seq: 1, shape: "selection", role: "walk", root: "wc-1" },
+      { id: "wc-1", seq: 2, shape: "world_changed", role: "person", what: "summarize steps" },
+    ]
+    for (let i = 1; i <= 10; i++) {
+      storeRows.push({ id: `sel-c-${i}`, seq: 10 + i * 3, shape: "selection", role: "walk", root: "wc-1", a: "call/fs_read" })
+      storeRows.push({ id: `hs-${i}`, seq: 11 + i * 3, shape: "hop", phase: "started", kind: "call", role: "walk", selection_ref: `sel-c-${i}`, call_id: `cid-${i}`, pointer_type: "fs_read" })
+      storeRows.push({ id: `out-${i}`, seq: 12 + i * 3, shape: "fileContent", role: "walk", selection_ref: `sel-c-${i}`, call_id: `cid-${i}`, root: "wc-1", content: `step-${i}-payload` })
+    }
+    const res = await callProduce({ input_refs: storeRows.map((r) => r.id) })
+    expect(res.status).toBe(200)
+    const shownCallRows = (lastPrompt?.inputs ?? []).filter((r: Row) => r.shape === "fileContent")
+    expect(shownCallRows.length).toBe(6)
+    expect(shownCallRows.map((r: Row) => r.id)).toEqual(["out-5", "out-6", "out-7", "out-8", "out-9", "out-10"])
+    expect(Array.isArray(lastPrompt?.prior_episode_steps)).toBe(true)
+    expect(lastPrompt!.prior_episode_steps.length).toBeGreaterThanOrEqual(4)
+  })
+
+  test("[MUST-FAIL] conceptSearch filters negative-lift concepts, ranks credited/non-story first, caps content at 1200 chars, and preserves cited concept_ids in uses and input_refs", async () => {
+    schemas = [{
+      shape: "shape_schema", id: "s-ans-c", target: "answer", description: "answer",
+      inputs: ["world_changed"], context: [],
+      reads: [{ type: "conceptSearch", query: "consensus" }],
+      schema: {
+        type: "object",
+        required: ["text", "uses"],
+        properties: {
+          text: { type: "string" },
+          uses: { type: "array", items: { type: "string", "x-shown": "drop" } },
+        },
+      },
+    }]
+    conceptSearchPayload = {
+      shape: "conceptMatches",
+      matches: [
+        { id: "concept_bad_noise", shape: "story", summary: "noisy", content: "bad" },
+        { id: "concept_raw_story", shape: "story", summary: "uncredited story", content: "raw" },
+        { id: "concept_good_fact", shape: "finding", summary: "credited finding", content: "x".repeat(2000) },
+      ],
+    }
+    posteriorHandler = (cells) => Response.json({
+      posts: cells.map((c) => {
+        if (c === "concept|concept_bad_noise") return { alpha: 1, beta: 12 } // n=11, ub90 < 0.40 -> dropped
+        if (c === "concept|concept_good_fact") return { alpha: 5, beta: 1 } // credited
+        return { alpha: 1, beta: 1 }
+      }),
+    })
+    storeRows = [
+      { id: "sel-1", seq: 1, shape: "selection", role: "walk", root: "wc-1" },
+      { id: "wc-1", seq: 2, shape: "world_changed", role: "person", what: "tell me about consensus" },
+    ]
+    llmContent = JSON.stringify({ text: "Based on the finding.", uses: ["wc-1", "concept_good_fact", "concept_invented"] })
+
+    const res = await callProduce({ input_refs: ["sel-1", "wc-1"] })
+    expect(res.status).toBe(200)
+    const shownMatches = lastPrompt?.reads?.[0]?.matches as Array<Record<string, unknown>>
+    expect(shownMatches.map((m) => m.id)).toEqual(["concept_good_fact", "concept_raw_story"])
+    expect(String(shownMatches[0]!.content).length).toBeLessThanOrEqual(1203)
+    expect(lastWrittenRow?.uses).toEqual(["wc-1", "concept_good_fact"])
+    expect(lastWrittenRow?.input_refs).toContain("concept_good_fact")
+    expect(lastWrittenRow?.input_refs).not.toContain("concept_raw_story")
+  })
+})

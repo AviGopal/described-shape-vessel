@@ -18,6 +18,8 @@ type Entry = { whole?: unknown; latest_by?: unknown; covers?: { shape?: unknown;
 type Ending = { stop_reason?: string; output_tokens?: number }
 
 const INPUT_ROW_MAX = 96 * 1024, CONTEXT_ROW_MAX = 8 * 1024, CONTEXT_BUDGET = 192 * 1024
+const TRANSIENT_CALL_ANSWER_CAP = 6, CONCEPT_CONTENT_MAX = 1200
+const STATEFUL_CALL_SHAPES = new Set(["gitWorktree", "gitDiff", "uiViewState", "repository"])
 const validBudget = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v >= 4096 && v <= 262144 ? v : undefined
 
 export const embeddedRows = (rows: unknown[]): Map<string, Record<string, unknown>> => {
@@ -385,13 +387,15 @@ const make = async (p: Ask): Promise<Response> => {
     if (typeof schemaObj !== "object" || schemaObj === null || Array.isArray(schemaObj)) return schemaObj
     return Object.fromEntries(Object.entries(schemaObj as Record<string, unknown>).filter(([k]) => !k.startsWith("x-requires") && k !== "x-mutates" && k !== "x-pure-read" && k !== "x-introspection"))
   }
-  const filterDescriptionsByDeclaredScope = (raw: unknown): unknown => {
+  const filterDescriptionsByDeclaredScope = (raw: unknown, declaredOnly: boolean): unknown => {
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw
     const epRows = episodeScopeRows()
     const filterObj = (x: Record<string, unknown>): Record<string, unknown> => {
       const inputsMap = typeof x.shape_inputs === "object" && x.shape_inputs !== null && !Array.isArray(x.shape_inputs)
         ? (x.shape_inputs as Record<string, unknown>) : undefined
       if (!inputsMap) return x
+      const hasInputs = Object.keys(inputsMap).length > 0
+      const callableOnly = declaredOnly && hasInputs
       const blocked = new Set(Object.entries(inputsMap).filter(([, sc]) => !scopeAllows(sc, epRows)).map(([k]) => k))
       const out: Record<string, unknown> = { ...x }
       for (const k of ["shape_descriptions", "shape_inputs", "shape_answers", "shape_changes", "shape_consumes"]) {
@@ -399,10 +403,14 @@ const make = async (p: Ask): Promise<Response> => {
         if (typeof m === "object" && m !== null && !Array.isArray(m)) {
           out[k] = Object.fromEntries(
             Object.entries(m as Record<string, unknown>)
-              .filter(([name]) => !blocked.has(name))
+              .filter(([name]) => !blocked.has(name) && (!callableOnly || Object.hasOwn(inputsMap, name)))
               .map(([name, val]) => [name, k === "shape_inputs" ? stripMetaKeys(val) : val]),
           )
         }
+      }
+      if (callableOnly) {
+        delete out.data_shapes
+        delete out.shape_producers
       }
       return out
     }
@@ -412,6 +420,57 @@ const make = async (p: Ask): Promise<Response> => {
     }
     return filterObj(o)
   }
+  const conceptIdsShown: string[] = []
+  const compactConceptSearch = async (raw: unknown): Promise<unknown> => {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw
+    const o = raw as Record<string, unknown>
+    const inner = typeof o.content === "object" && o.content !== null && !Array.isArray(o.content) ? o.content as Record<string, unknown> : o
+    if (!Array.isArray(inner.matches)) return raw
+    const rawMatches = inner.matches.filter((m): m is Record<string, unknown> => typeof m === "object" && m !== null && !Array.isArray(m))
+    const ids = rawMatches.map((m) => (typeof m.id === "string" && m.id.startsWith("concept_") ? m.id : "")).filter(Boolean)
+    const postById = new Map<string, { alpha: number; beta: number }>()
+    if (ids.length > 0) {
+      const postAns = await records(SHAPE.POSTERIOR, { cells: ids.map((id) => `concept|${id}`) }).catch(() => ({ ok: false, body: null }))
+      const posts = postAns.ok ? (postAns.body as { posts?: unknown } | null)?.posts : undefined
+      if (Array.isArray(posts) && posts.length === ids.length) {
+        posts.forEach((post: { alpha?: unknown; beta?: unknown } | null | undefined, i: number) => {
+          const a = post?.alpha, b = post?.beta
+          if (typeof a === "number" && typeof b === "number" && Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) {
+            postById.set(ids[i]!, { alpha: a, beta: b })
+          }
+        })
+      }
+    }
+    const keptMatches: Array<{ match: Record<string, unknown>; credited: number; nonStory: number; mean: number; idx: number }> = []
+    for (let idx = 0; idx < rawMatches.length; idx++) {
+      const m = rawMatches[idx]!
+      const id = typeof m.id === "string" ? m.id : ""
+      const post = id ? postById.get(id) : undefined
+      let mean = 0.5
+      let credited = 0
+      if (post) {
+        const s = post.alpha + post.beta
+        const n = Math.max(0, (post.alpha - 1) + (post.beta - 1))
+        mean = post.alpha / s
+        const variance = (post.alpha * post.beta) / (s * s * (s + 1))
+        const ub90 = Math.min(1, mean + 1.2816 * Math.sqrt(Math.max(0, variance)))
+        if (n >= 4 && ub90 < 0.40) continue
+        if (post.alpha > 1) credited = 1
+      }
+      const nextM: Record<string, unknown> = { ...m }
+      if (typeof nextM.content === "string" && nextM.content.length > CONCEPT_CONTENT_MAX) {
+        nextM.content = `${nextM.content.slice(0, CONCEPT_CONTENT_MAX)}...`
+      } else if (typeof nextM.content === "object" && nextM.content !== null) {
+        const s = JSON.stringify(nextM.content)
+        if (s.length > CONCEPT_CONTENT_MAX) nextM.content = `${s.slice(0, CONCEPT_CONTENT_MAX)}...`
+      }
+      if (id.startsWith("concept_")) conceptIdsShown.push(id)
+      keptMatches.push({ match: nextM, credited, nonStory: m.shape === "story" ? 0 : 1, mean, idx })
+    }
+    keptMatches.sort((a, b) => (b.credited - a.credited) || (b.nonStory - a.nonStory) || (Math.abs(b.mean - a.mean) > 1e-9 ? b.mean - a.mean : 0) || (a.idx - b.idx))
+    const nextInner = { ...inner, matches: keptMatches.map((x) => x.match) }
+    return inner === o ? nextInner : { ...o, content: nextInner }
+  }
   const looked: unknown[] = [], answered: Array<{ type: string; answer: unknown }> = [], ownerShown: unknown[] = []
   for (const marked of [schema.reads ?? []].flat() as object[]) {
     const { shown: mark, optional, ...pointer } = marked as Record<string, unknown>, ptr = await bound(pointer)
@@ -419,7 +478,11 @@ const make = async (p: Ask): Promise<Response> => {
     const r = await resolve(ptr)
     if (!r.ok) { if (optional === true) continue; return fail(r.status, r.text, unservedOf(r.text)) }
     const pType = String((pointer as { type?: unknown }).type ?? "")
-    const rawBody = pType === "shapeDescriptions" ? filterDescriptionsByDeclaredScope(unspent(r.body)) : unspent(r.body)
+    const declaredOnly = (pointer as { declared?: unknown }).declared === true
+    let rawBody = pType === "shapeDescriptions" ? filterDescriptionsByDeclaredScope(unspent(r.body), declaredOnly) : unspent(r.body)
+    if (pType === "conceptSearch" || (typeof rawBody === "object" && rawBody !== null && !Array.isArray(rawBody) && ((rawBody as Record<string, unknown>).shape === "conceptMatches" || ((rawBody as { content?: { shape?: unknown } }).content?.shape === "conceptMatches")))) {
+      rawBody = await compactConceptSearch(rawBody)
+    }
     const body = boundReadRows(rawBody, pType)
     looked.push(body); if (mark === true) ownerShown.push(body); answered.push({ type: pType, answer: body })
   }
@@ -448,7 +511,20 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const hasRepoAudience = used.some((x) => (isInput(x) || ofRoot(x)) && (x.shape === "gap" || x.role === "person" || x.role === "owner"))
   const sharedOwner = (r: Row): boolean => r.role === SHAPE.OWNER && r.root == null && r.selection_ref == null && (r.shape !== "repository" || hasRepoAudience)
-  const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && (ofRoot(r) || sharedOwner(r))) : []
+  const isGradientRow = (r: Row): boolean =>
+    !isInput(r) && ofRoot(r) && (
+      ((r.shape === "outcome" || r.shape === "land_verdict") && (r.role === "person" || r.r === 0))
+      || (r.shape === "failure" && r.kind === "stall")
+      || (r.shape === "world_changed" && r.role === "person" && ancestorIdsOf().has(String(r.id)))
+    )
+  const isTransientCallAnswer = (x: Row): boolean =>
+    hasCallAnswers && !isInput(x) && entryOf(x)?.whole !== true && !STATEFUL_CALL_SHAPES.has(String(x.shape)) && !isGradientRow(x)
+    && (answersOf?.(x) === true || (x.shape === "hop" && x.phase === "ended" && (x.kind === "call" || x.kind === "run")))
+  const allowedTransientIds = hasCallAnswers
+    ? new Set(newestFirst(used.filter(isTransientCallAnswer)).slice(0, TRANSIENT_CALL_ANSWER_CAP).map((r) => r.id))
+    : undefined
+  const withinTransientCap = (x: Row): boolean => !isTransientCallAnswer(x) || (allowedTransientIds?.has(x.id) ?? true)
+  const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && withinTransientCap(r) && (ofRoot(r) || sharedOwner(r))) : []
   const citesInput = (r: Row): boolean => [r.input_refs].flat().some((id) => inputIds.includes(String(id)))
   const reqRows = all.some((r) => r.shape === SHAPE.REQUIRES) ? all.filter((r) => r.shape === SHAPE.REQUIRES) : await records(SHAPE.READ, { shape: SHAPE.REQUIRES }).then((a) => (a.ok && Array.isArray(a.body) ? a.body as Row[] : []))
   const reqs = [...reqRows.filter((r) => r.role === SHAPE.OWNER).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).reduce((m, r) => m.set(JSON.stringify([String(r.for), String(r.needs)]), r), new Map<string, Row>()).values()].filter((r) => r.retired !== true)
@@ -464,12 +540,6 @@ const make = async (p: Ask): Promise<Response> => {
   const fill = (rs: Row[], cap: number, sort: (rs: Row[]) => Row[] = newestFirst): void => {
     for (const r of sort(rs)) { if (fitted.has(r.id)) continue; const size = JSON.stringify(shownAs(r)).length; if (spent + size <= cap) { spent += size; fitted.add(r.id) } }
   }
-  const isGradientRow = (r: Row): boolean =>
-    !isInput(r) && ofRoot(r) && (
-      ((r.shape === "outcome" || r.shape === "land_verdict") && (r.role === "person" || r.r === 0))
-      || (r.shape === "failure" && r.kind === "stall")
-      || (r.shape === "world_changed" && r.role === "person" && ancestorIdsOf().has(String(r.id)))
-    )
   const listed = (r: Row): number => wanted.findIndex((x) => matches(r, x, answersOf))
   fill(used.filter(isGradientRow), Math.min(budget, Math.max(4096, Math.floor(budget * 0.25))))
   fill(kept, budget * share, (rs) => [...rs].sort((a, b) => (Number(sharedOwner(b)) - Number(sharedOwner(a))) || (listed(a) - listed(b)) || ((order.get(b.id) ?? 0) - (order.get(a.id) ?? 0))))
@@ -482,7 +552,7 @@ const make = async (p: Ask): Promise<Response> => {
 
   if (schema.rank_context === true) {
     const remaining = used.filter((x) => {
-      if (isInput(x) || fitted.has(x.id) || elsewhere(x)) return false
+      if (isInput(x) || fitted.has(x.id) || elsewhere(x) || !withinTransientCap(x)) return false
       const s = byIdAll.get(String(x.selection_ref))
       if (s !== undefined && elsewhere(s)) return false
       return true
@@ -502,7 +572,7 @@ const make = async (p: Ask): Promise<Response> => {
       if (oa !== ob) return ob - oa; if (Math.abs(sb - sa) > 1e-9) return sb - sa
       return (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0)
     }))
-  } else fill(used.filter((x) => !isInput(x)), budget)
+  } else fill(used.filter((x) => !isInput(x) && withinTransientCap(x)), budget)
 
   const seen = used.filter((r) => isInput(r) || fitted.has(r.id)), omitted = used.length - seen.length
   const notShownWhole = used.filter((r) => !isInput(r) && !fitted.has(r.id) && isWhole(r)).slice(0, 20).map((r) => {
@@ -634,7 +704,7 @@ const make = async (p: Ask): Promise<Response> => {
     if (!Array.isArray(body.items) || body.items.length === 0) {
       return Response.json({ declined: true, shape: SHAPE.INTERPOLATE, why: "empty items", spend })
     }
-    const shownIds = new Set(cited)
+    const shownIds = new Set([...cited, ...conceptIdsShown])
     const validated: Array<{ shape: string; schemaId: string; payload: Record<string, unknown> }> = []
     for (const raw of body.items.slice(0, 8)) {
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue
@@ -681,11 +751,12 @@ const make = async (p: Ask): Promise<Response> => {
     for (let idx = 0; idx < validated.length; idx++) {
       const item = validated[idx]!
       const { context_omitted: _o, oldest_shown_seq: _s, root: _r, seq_resolved: _q, shown_dropped: _d, spend: _p, ...said } = item.payload
+      const usedConceptIds = Array.isArray(said.uses) ? said.uses.filter((x): x is string => typeof x === "string" && x.startsWith("concept_")) : []
       const row = {
         ...said,
         shape: item.shape,
         schema_ref: item.schemaId,
-        input_refs: cited,
+        input_refs: usedConceptIds.length > 0 ? [...new Set([...cited, ...usedConceptIds])] : cited,
         context_omitted: omitted,
         ...seqResolvedOf(),
         ...shownDroppedOf(),
@@ -709,7 +780,7 @@ const make = async (p: Ask): Promise<Response> => {
   }
   body = seqsToIds(schema.schema, body, seqMap, resolved) as Record<string, unknown>
 
-  const shownIds = new Set(cited), unshown = unseenIn(schema.schema, body, shownIds, "", true)
+  const shownIds = new Set([...cited, ...conceptIdsShown]), unshown = unseenIn(schema.schema, body, shownIds, "", true)
   if (unshown.length > 0) {
     const carried = embeddedRows([...shown, ...read]), asked = [...new Set(unshown.map((u) => u.value).filter((id) => carried.has(id)))]
     if (asked.length > 0) {
@@ -768,8 +839,9 @@ const make = async (p: Ask): Promise<Response> => {
   const shownSeqs = used.filter((r) => fitted.has(r.id) && typeof r.seq === "number").map((r) => Number(r.seq))
   await rootOf()
   const { context_omitted: _o, oldest_shown_seq: _s, root: _r, seq_resolved: _q, shown_dropped: _d, spend: _p, ...said } = body as Record<string, unknown>
+  const usedConceptIds = Array.isArray(said.uses) ? said.uses.filter((x): x is string => typeof x === "string" && x.startsWith("concept_")) : []
   const row = {
-    ...said, shape: p.shape, input_refs: cited, context_omitted: omitted, ...seqResolvedOf(), ...shownDroppedOf(),
+    ...said, shape: p.shape, input_refs: usedConceptIds.length > 0 ? [...new Set([...cited, ...usedConceptIds])] : cited, context_omitted: omitted, ...seqResolvedOf(), ...shownDroppedOf(),
     ...(rootId ? { root: rootId } : {}), ...(shownSeqs.length > 0 ? { oldest_shown_seq: Math.min(...shownSeqs) } : {}),
     selection_ref: p.selection_ref, call_id: p.call_id, producer: String(typeof last.result.served_model === "string" && last.result.served_model !== "" ? last.result.served_model : last.result[last.field]), spend,
   }

@@ -625,15 +625,36 @@ const make = async (p: Ask): Promise<Response> => {
     }
     priorSteps.push(...packed.reverse())
   }
-  const cutTails: Array<{ seq: unknown; shape: unknown; tail: string }> = []
+  const episodeRequests: Array<Record<string, unknown>> = []
+  if (p.shape === "answer" && hasCallAnswers && rootId !== undefined && rootId !== "") {
+    const ownReqs = all
+      .filter((r) => r.shape === "request" && r.root === rootId)
+      .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))
+      .slice(-16)
+    for (const req of ownReqs) {
+      const ptr = typeof req.pointer === "object" && req.pointer !== null ? req.pointer as Record<string, unknown> : undefined
+      const item: Record<string, unknown> = { seq: req.seq }
+      if (typeof ptr?.type === "string" && ptr.type !== "") item.call = ptr.type
+      if (typeof ptr?.target === "string" && ptr.target !== "") item.target = scrubHex(ptr.target.slice(0, 140))
+      if (typeof ptr?.shape_name === "string" && ptr.shape_name !== "") item.shape_name = scrubHex(ptr.shape_name.slice(0, 80))
+      if (typeof req.why === "string" && req.why.trim() !== "") item.why = scrubHex(req.why.trim().slice(0, 240))
+      if (typeof req.none === "string" && req.none.trim() !== "") item.none = scrubHex(req.none.trim().slice(0, 200))
+      episodeRequests.push(item)
+    }
+  }
+  const cutTails: Array<{ seq: unknown; shape: unknown; tail: string; omitted_keys?: string[] }> = []
   if (hasCallAnswers) {
-    const rawTails: Array<{ seq: number; item: { seq: unknown; shape: unknown; tail: string } }> = []
+    const CUT_META_KEYS = new Set(["id", "seq", "t", "writer", "role", "root", "selection_ref", "call_id", "input_refs", "pool_refs"])
+    const rawTails: Array<{ seq: number; item: { seq: unknown; shape: unknown; tail: string; omitted_keys?: string[] } }> = []
     for (let idx = 0; idx < seen.length; idx++) {
       const r = seen[idx]!
       if (isInput(r) || shown[idx]?.cut !== true) continue
       const src = (r.shape === "hop" && typeof r.output === "object" && r.output !== null && !Array.isArray(r.output) ? r.output : r) as Record<string, unknown>
+      const startStr = String(shown[idx]?.start ?? "")
+      const omittedKeys = Object.keys(src).filter((k) => !CUT_META_KEYS.has(k) && !startStr.includes(`"${k}":`)).slice(0, 20)
       const longStr = [src.stdout, src.content, src.stderr, src.text, src.diff].find((x): x is string => typeof x === "string" && x.length > 400)
-      if (longStr !== undefined) rawTails.push({ seq: Number(r.seq ?? 0), item: { seq: r.seq, shape: r.shape, tail: scrubHex(longStr.slice(-600)) } })
+      const tailText = longStr !== undefined ? scrubHex(longStr.slice(-600)) : scrubHex(JSON.stringify(unspent(src)).slice(-600))
+      rawTails.push({ seq: Number(r.seq ?? 0), item: { seq: r.seq, shape: r.shape, tail: tailText, ...(omittedKeys.length > 0 ? { omitted_keys: omittedKeys } : {}) } })
     }
     for (const t of rawTails.sort((a, b) => a.seq - b.seq).slice(-4)) cutTails.push(t.item)
   }
@@ -652,6 +673,7 @@ const make = async (p: Ask): Promise<Response> => {
     reads: looked,
     ...(omitted > 0 ? { omitted: `${omitted} older context rows are not shown` } : {}),
     ...(priorSteps.length > 0 ? { prior_episode_steps: priorSteps } : {}),
+    ...(episodeRequests.length > 0 ? { episode_requests: episodeRequests } : {}),
     ...(cutTails.length > 0 ? { cut_tails: cutTails } : {}),
     ...(namedNotShown.length > 0 ? { named_not_shown: `rows a shown refusal names that did not fit: ${namedNotShown.join(", ")}` } : {}),
     ...(notShownWhole.length > 0 ? { not_shown_whole: notShownWhole } : {}),

@@ -232,6 +232,60 @@ describe("Stage 1 prompt diet and conceptSearch uses attribution", () => {
     expect(lastWrittenRow?.input_refs).not.toContain("repo-unconsumed")
   })
 
+  test("[MUST-FAIL] 75-tool registry under 16KiB reads_budget batches posterior <= 64 and never evicts proven (alpha > 1) tools below untried Beta(1,1) bindings", async () => {
+    schemas = [{
+      shape: "shape_schema", id: "s-req-75", target: "request", description: "request",
+      reads_budget: 16384,
+      inputs: ["world_changed"], context: [],
+      reads: [{ type: "shapeDescriptions", declared: true }],
+      schema: {
+        type: "object",
+        properties: {
+          pointer: { type: "object", required: ["type"], properties: { type: { type: "string" } }, additionalProperties: true },
+          none: { type: "string" },
+          uses: { type: "array", items: { type: "string", "x-shown": "drop" } },
+        },
+      },
+    }]
+    const shapeInputs: Record<string, unknown> = {}
+    const shapeDescs: Record<string, string> = {}
+    const provenNames = ["git_land", "target_inspect", "shape_bind", "target_probe", "record_read", "concept_write", "uiView_write", "fs_edit", "git_diff", "git_worktree"]
+    for (const n of provenNames) {
+      shapeInputs[n] = { type: "object", required: ["arg"], properties: { arg: { type: "string", description: "V".repeat(220) }, opt: { type: "integer", description: "V".repeat(180) } } }
+      shapeDescs[n] = `Proven tool ${n} with detailed description ${"X".repeat(120)}`
+    }
+    for (let i = 1; i <= 65; i++) {
+      const n = `hz_untried_feed_${i}`
+      shapeInputs[n] = { type: "object", properties: { id: { type: "string", description: "U".repeat(220) }, page: { type: "integer", description: "U".repeat(180) } } }
+      shapeDescs[n] = `Untried bound feed ${n} ${"Y".repeat(120)}`
+    }
+    shapeDescPayload = { content: { shape_inputs: shapeInputs, shape_descriptions: shapeDescs, shape_consumes: Object.fromEntries(Object.keys(shapeInputs).map((k) => [k, [{ shape: "world_changed", binds: { id: "id" } }]])) } }
+    const batchSizes: number[] = []
+    posteriorHandler = (cells) => {
+      batchSizes.push(cells.length)
+      return Response.json({
+        posts: cells.map((c) => {
+          const tool = c.slice(5).split("|")[0] ?? ""
+          if (provenNames.includes(tool)) return { alpha: 1.5, beta: 4.5 } // ub95=0.57 < untried Beta(1,1) ub95=0.98, yet alpha > 1!
+          return { alpha: 1, beta: 1 }
+        }),
+      })
+    }
+    storeRows = [
+      { id: "sel-75", seq: 1, shape: "selection", role: "walk", root: "wc-75" },
+      { id: "wc-75", seq: 2, shape: "world_changed", role: "detector", what: "check" },
+    ]
+    llmContent = JSON.stringify({ pointer: { type: "git_land", arg: "/tmp/w" }, uses: [] })
+    const res = await callProduce({ type: "request", shape: "request", selection_ref: "sel-75", input_refs: ["sel-75", "wc-75"] })
+    expect(res.status).toBe(200)
+    expect(batchSizes.every((sz) => sz <= 64)).toBe(true)
+    expect(batchSizes.reduce((a, b) => a + b, 0)).toBe(75)
+    const shownKeys = Object.keys(lastPrompt?.reads?.[0]?.content?.shape_inputs ?? {})
+    for (const p of provenNames) expect(shownKeys).toContain(p)
+    expect(shownKeys.length).toBe(75)
+    expect(JSON.stringify(lastPrompt?.reads?.[0]).length).toBeLessThanOrEqual(16384)
+  })
+
   test("[MUST-FAIL] conceptSearch filters negative-lift concepts, ranks credited/non-story first, caps content at 1200 chars, and preserves cited concept_ids in uses and input_refs", async () => {
     schemas = [{
       shape: "shape_schema", id: "s-ans-c", target: "answer", description: "answer",

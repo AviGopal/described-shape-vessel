@@ -349,11 +349,17 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const slimInputSchema = (sc: unknown): unknown => {
     if (typeof sc !== "object" || sc === null || Array.isArray(sc)) return sc
-    const o = sc as Record<string, unknown>, props = o.properties
-    const slimProps = typeof props === "object" && props !== null && !Array.isArray(props)
-      ? Object.fromEntries(Object.entries(props as Record<string, unknown>).map(([k, v]) => [k, typeof v === "object" && v !== null && !Array.isArray(v) ? Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([pk]) => pk !== "description")) : v]))
-      : undefined
-    return Object.fromEntries(Object.entries(o).filter(([k]) => k !== "description").map(([k, v]) => [k, k === "properties" && slimProps ? slimProps : v]))
+    const o = sc as Record<string, unknown>, out: Record<string, unknown> = {}
+    if (o.type !== undefined) out.type = o.type
+    if (o.enum !== undefined) out.enum = o.enum
+    if (Array.isArray(o.required) && o.required.length > 0) out.required = o.required
+    if (o.items !== undefined) out.items = slimInputSchema(o.items)
+    if (Array.isArray(o.anyOf)) out.anyOf = o.anyOf.map(slimInputSchema)
+    if (Array.isArray(o.oneOf)) out.oneOf = o.oneOf.map(slimInputSchema)
+    if (typeof o.properties === "object" && o.properties !== null && !Array.isArray(o.properties)) {
+      out.properties = Object.fromEntries(Object.entries(o.properties as Record<string, unknown>).map(([k, v]) => [k, slimInputSchema(v)]))
+    }
+    return Object.keys(out).length > 0 ? out : o
   }
   const rankAndBoundShapeDescriptions = async (filtered: unknown, declaredOnly: boolean, cap: number): Promise<unknown> => {
     if (typeof filtered !== "object" || filtered === null || Array.isArray(filtered)) return filtered
@@ -363,31 +369,37 @@ const make = async (p: Ask): Promise<Response> => {
     if (!declaredOnly || !inputsMap || Object.keys(inputsMap).length === 0) return filtered
     const names = Object.keys(inputsMap), rRole = typeof rootRowOf()?.role === "string" ? String(rootRowOf()!.role) : ""
     const cells = names.map((n) => rRole ? `call/${n}|asker:${rRole}` : `call/${n}`)
-    const postAns = await records(SHAPE.POSTERIOR, { cells }).catch(() => ({ ok: false, body: null }))
-    const rawPosts = postAns.ok ? (postAns.body as { posts?: Array<{ alpha?: unknown; beta?: unknown }> } | null)?.posts : undefined
+    const rawPosts: Array<{ alpha?: unknown; beta?: unknown }> = []
+    for (let off = 0; off < cells.length; off += 64) {
+      const chunk = cells.slice(off, off + 64)
+      const postAns = await records(SHAPE.POSTERIOR, { cells: chunk, as_of_seq: 9007199254740991 }).catch(() => ({ ok: false, body: null }))
+      const ps = postAns.ok ? (postAns.body as { posts?: Array<{ alpha?: unknown; beta?: unknown }> } | null)?.posts : undefined
+      for (let k = 0; k < chunk.length; k++) rawPosts.push(ps?.[k] ?? {})
+    }
     const stats = names.map((name, i) => {
-      const a = typeof rawPosts?.[i]?.alpha === "number" && Number.isFinite(rawPosts[i]!.alpha!) && rawPosts[i]!.alpha! > 0 ? Number(rawPosts[i]!.alpha) : 1
-      const b = typeof rawPosts?.[i]?.beta === "number" && Number.isFinite(rawPosts[i]!.beta!) && rawPosts[i]!.beta! > 0 ? Number(rawPosts[i]!.beta) : 1
-      const n = Math.max(0, a + b - 2), mean = a / (a + b), ub95 = betaUB95(a, b)
-      return { name, a, b, n, mean, ub95 }
+      const a = typeof rawPosts[i]?.alpha === "number" && Number.isFinite(rawPosts[i]!.alpha!) && rawPosts[i]!.alpha! > 0 ? Number(rawPosts[i]!.alpha) : 1
+      const b = typeof rawPosts[i]?.beta === "number" && Number.isFinite(rawPosts[i]!.beta!) && rawPosts[i]!.beta! > 0 ? Number(rawPosts[i]!.beta) : 1
+      const n = Math.max(0, a + b - 2), mean = a / (a + b), ub95 = betaUB95(a, b), tier = a > 1.01 ? 2 : b <= 1.01 ? 1 : 0
+      return { name, a, b, n, mean, ub95, tier }
     })
     const anyObserved = stats.some((s) => s.a !== 1 || s.b !== 1)
     let active = anyObserved ? stats.filter((s) => !(s.n >= 6 && s.ub95 < 0.25)) : stats
     if (active.length === 0) active = stats
-    if (anyObserved) active = [...active].sort((u, v) => (Math.abs(v.ub95 - u.ub95) > 1e-9 ? v.ub95 - u.ub95 : u.name.localeCompare(v.name)))
+    if (anyObserved) active = [...active].sort((u, v) => (v.tier - u.tier) || (Math.abs(v.ub95 - u.ub95) > 1e-9 ? v.ub95 - u.ub95 : u.name.localeCompare(v.name)))
     const buildWith = (list: typeof active, slim: boolean): Record<string, unknown> => {
-      const keep = new Set(list.map((s) => s.name)), next: Record<string, unknown> = { ...x }
-      for (const k of ["shape_descriptions", "shape_inputs", "shape_answers", "shape_changes", "shape_consumes"]) {
+      const keep = new Set(list.map((s) => s.name)), next: Record<string, unknown> = slim ? {} : { ...x }
+      const keys = slim ? ["shape_descriptions", "shape_inputs"] : ["shape_descriptions", "shape_inputs", "shape_answers", "shape_changes", "shape_consumes"]
+      for (const k of keys) {
         const m = x[k]
         if (typeof m === "object" && m !== null && !Array.isArray(m)) {
           next[k] = Object.fromEntries(list.filter((s) => Object.hasOwn(m as object, s.name) && keep.has(s.name)).map((s) => {
             const val = (m as Record<string, unknown>)[s.name]
-            return [s.name, slim && k === "shape_inputs" ? slimInputSchema(val) : (slim && k === "shape_descriptions" && typeof val === "string" ? val.slice(0, 140) : val)]
+            return [s.name, slim && k === "shape_inputs" ? slimInputSchema(val) : (slim && k === "shape_descriptions" && typeof val === "string" ? val.slice(0, 80) : val)]
           }))
         }
       }
       if (anyObserved) {
-        const sp = Object.fromEntries(list.filter((s) => s.n > 0).map((s) => [s.name, { alpha: Math.round(s.a * 100) / 100, beta: Math.round(s.b * 100) / 100, mean: Math.round(s.mean * 1000) / 1000 }]))
+        const sp = Object.fromEntries(list.filter((s) => s.n > 0).map((s) => [s.name, slim ? [Math.round(s.a * 10) / 10, Math.round(s.b * 10) / 10] : { alpha: Math.round(s.a * 100) / 100, beta: Math.round(s.b * 100) / 100, mean: Math.round(s.mean * 1000) / 1000 }]))
         if (Object.keys(sp).length > 0) next.shape_posteriors = sp
       }
       return outer.content === x ? { ...outer, content: next } : next

@@ -19,8 +19,12 @@ type Ending = { stop_reason?: string; output_tokens?: number }
 
 const INPUT_ROW_MAX = 96 * 1024, CONTEXT_ROW_MAX = 8 * 1024, CONTEXT_BUDGET = 192 * 1024
 const TRANSIENT_CALL_ANSWER_CAP = 6, CONCEPT_CONTENT_MAX = 1200
-const STATEFUL_CALL_SHAPES = new Set(["gitWorktree", "gitDiff", "uiViewState", "repository"])
 const validBudget = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v >= 4096 && v <= 262144 ? v : undefined
+const betaUB95 = (a: number, b: number): number => {
+  const s = a + b; if (s <= 0) return 1
+  const m = a / s, v = (a * b) / (s * s * (s + 1))
+  return Math.min(1, m + 1.96 * Math.sqrt(Math.max(0, v)))
+}
 
 export const embeddedRows = (rows: unknown[]): Map<string, Record<string, unknown>> => {
   const out = new Map<string, Record<string, unknown>>()
@@ -220,7 +224,10 @@ const make = async (p: Ask): Promise<Response> => {
           anc.add(id)
           const row = byIdAll.get(id)
           if (row !== undefined) {
-            for (const ref of [row.input_refs ?? []].flat().map(String)) if (ref !== "" && !anc.has(ref)) next.push(ref)
+            const causalRefs = row.role === SHAPE.DESCRIBED && (Array.isArray(row.uses) || row.shape === "request")
+              ? [row.root, ...(Array.isArray(row.uses) ? row.uses : [])]
+              : [row.input_refs ?? []].flat()
+            for (const ref of causalRefs.map(String)) if (ref !== "" && ref !== "undefined" && !anc.has(ref)) next.push(ref)
           }
         }
         frontier = next
@@ -243,7 +250,6 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const ownSelection = (sel: Row): boolean => typeof sel.root === "string" && sel.root !== "" && rootId !== undefined && rootId !== "" && !elsewhere(sel)
   await rootOf()
-  const isDetectorNoveltyRoot = rootRowOf()?.role === "detector" && rootRowOf()?.shape !== "gap"
   const CALL_ANSWER_EXCLUDED = new Set(["request", "answer", "outcome", "due", "land_verdict", "shape_schema", p.shape])
   const answersOf = hasCallAnswers ? (() => {
     const ownSel = (sid: unknown): boolean => { const s = byIdAll.get(String(sid)); return s !== undefined && s.shape === "selection" && (rootId === "" || s.root === rootId) }
@@ -265,19 +271,6 @@ const make = async (p: Ask): Promise<Response> => {
     return [from === undefined ? r : { ...r, ...Object.fromEntries(take.filter((k) => from[k] !== undefined).map((k) => [k, from[k]])) }]
   })
   const inputs = new Set((schema.inputs as unknown[]).map((e) => typeof e === "object" && e !== null ? String((e as { shape?: unknown }).shape) : String(e)))
-  if (isDetectorNoveltyRoot && rootId !== "") {
-    used = used.filter((r) => !(r.shape === "answer" && r.root !== undefined && r.root !== rootId))
-    if (p.shape === "answer") {
-      const hasDataCallAns = used.some((x) => x.id !== rootId && x.shape !== "boundShape" && x.shape !== "uiViewState" && x.shape !== "world_changed" && x.shape !== "outcome" && x.shape !== "failure" && x.shape !== "hop")
-      used = used.filter((r) => {
-        if (r.shape === "world_changed" && String(r.id) !== rootId) return false
-        if (r.shape === "outcome" && r.root !== rootId) return false
-        if (r.shape === "uiViewState") return false
-        if (hasDataCallAns && r.shape === "boundShape") return false
-        return true
-      })
-    }
-  }
   const isInput = (r: Row): boolean => {
     if (!inputs.has(String(r.shape)) || elsewhere(r)) return false
     const rr = rootRowOf()
@@ -308,8 +301,7 @@ const make = async (p: Ask): Promise<Response> => {
   const recentReqIds = wantsOwnRequests
     ? new Set(all.filter((r) => r.shape === "request" && (rootId === "" || r.root === rootId)).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).slice(-8).map((r) => r.id))
     : undefined
-  const isViewRow = (r: Row): boolean => r.shape === "uiViewState" || (r.shape === "hop" && typeof r.output === "object" && r.output !== null && !Array.isArray(r.output) && (r.output as Record<string, unknown>).shape === "uiViewState")
-  const isWhole = (r: Row): boolean => !isInput(r) && (entryOf(r)?.whole === true || isViewRow(r))
+  const isWhole = (r: Row): boolean => !isInput(r) && entryOf(r)?.whole === true
   const compactReq = (r: Row): Row => {
     const ptr = typeof r.pointer === "object" && r.pointer !== null ? r.pointer as Record<string, unknown> : undefined
     return {
@@ -319,20 +311,8 @@ const make = async (p: Ask): Promise<Response> => {
       ...(typeof r.none === "string" && r.none !== "" ? { none: r.none.slice(0, 300) } : {}),
     }
   }
-  const stripViewObj = (o: Record<string, unknown>): Record<string, unknown> => {
-    if (o.shape !== "uiViewState" || o.is_component_view === true || !Array.isArray(o.entries)) return o
-    const { components: _c, reads: _rd, notDrawn: _nd, writtenBy: _wb, writtenAt: _wa, undoOf: _uo, restoreOf: _ro, isDefault: _id, isComponentView: _icv, ...rest } = o
-    return rest
-  }
-  const compactViewState = (r: Row): Row => {
-    if (r.shape === "uiViewState") return stripViewObj(r) as Row
-    if (r.shape === "hop" && typeof r.output === "object" && r.output !== null && !Array.isArray(r.output) && (r.output as Record<string, unknown>).shape === "uiViewState") {
-      return { ...r, output: stripViewObj(r.output as Record<string, unknown>) } as Row
-    }
-    return r
-  }
   const shownAs = (r: Row): Row => isInput(r) ? unspent(r)
-    : (wantsOwnRequests && r.shape === "request" ? clip(compactReq(r), 1024) : clip(unspent(isViewRow(r) ? compactViewState(r) : r), isWhole(r) ? INPUT_ROW_MAX : CONTEXT_ROW_MAX))
+    : (wantsOwnRequests && r.shape === "request" ? clip(compactReq(r), 1024) : clip(unspent(r), isWhole(r) ? INPUT_ROW_MAX : CONTEXT_ROW_MAX))
   if (recentReqIds !== undefined) used = used.filter((r) => r.shape !== "request" || recentReqIds.has(r.id))
   const inputRows = used.filter(isInput), inputIds = inputRows.map((r) => r.id)
 
@@ -360,12 +340,65 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const rawRB = (schema as { reads_budget?: unknown }).reads_budget
   const readsBudget = typeof rawRB === "number" && Number.isFinite(rawRB) && rawRB > 0 ? rawRB : 65_536
-  const boundReadRows = (body: unknown, type: string): unknown => {
-    if (type !== SHAPE.READ || !Array.isArray(body) || JSON.stringify(body).length <= readsBudget) return body
+  const boundReadRows = (body: unknown, type: string, cap: number): unknown => {
+    if (type !== SHAPE.READ || !Array.isArray(body) || JSON.stringify(body).length <= cap) return body
     const sorted = body.map((item, idx) => ({ item, idx })).sort((a, b) => (Number((b.item as Row)?.seq ?? 0) - Number((a.item as Row)?.seq ?? 0)) || (b.idx - a.idx))
     const picked: unknown[] = []; let readSpent = 0
-    for (const { item } of sorted) { const sz = JSON.stringify(item).length + (picked.length === 0 ? 2 : 1); if (readSpent + sz <= readsBudget) { readSpent += sz; picked.push(item) } }
+    for (const { item } of sorted) { const sz = JSON.stringify(item).length + (picked.length === 0 ? 2 : 1); if (readSpent + sz <= cap) { readSpent += sz; picked.push(item) } }
     return picked.reverse()
+  }
+  const slimInputSchema = (sc: unknown): unknown => {
+    if (typeof sc !== "object" || sc === null || Array.isArray(sc)) return sc
+    const o = sc as Record<string, unknown>, props = o.properties
+    const slimProps = typeof props === "object" && props !== null && !Array.isArray(props)
+      ? Object.fromEntries(Object.entries(props as Record<string, unknown>).map(([k, v]) => [k, typeof v === "object" && v !== null && !Array.isArray(v) ? Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([pk]) => pk !== "description")) : v]))
+      : undefined
+    return Object.fromEntries(Object.entries(o).filter(([k]) => k !== "description").map(([k, v]) => [k, k === "properties" && slimProps ? slimProps : v]))
+  }
+  const rankAndBoundShapeDescriptions = async (filtered: unknown, declaredOnly: boolean, cap: number): Promise<unknown> => {
+    if (typeof filtered !== "object" || filtered === null || Array.isArray(filtered)) return filtered
+    const outer = filtered as Record<string, unknown>
+    const x = typeof outer.content === "object" && outer.content !== null && !Array.isArray(outer.content) ? (outer.content as Record<string, unknown>) : outer
+    const inputsMap = typeof x.shape_inputs === "object" && x.shape_inputs !== null && !Array.isArray(x.shape_inputs) ? (x.shape_inputs as Record<string, unknown>) : undefined
+    if (!declaredOnly || !inputsMap || Object.keys(inputsMap).length === 0) return filtered
+    const names = Object.keys(inputsMap), rRole = typeof rootRowOf()?.role === "string" ? String(rootRowOf()!.role) : ""
+    const cells = names.map((n) => rRole ? `call/${n}|asker:${rRole}` : `call/${n}`)
+    const postAns = await records(SHAPE.POSTERIOR, { cells }).catch(() => ({ ok: false, body: null }))
+    const rawPosts = postAns.ok ? (postAns.body as { posts?: Array<{ alpha?: unknown; beta?: unknown }> } | null)?.posts : undefined
+    const stats = names.map((name, i) => {
+      const a = typeof rawPosts?.[i]?.alpha === "number" && Number.isFinite(rawPosts[i]!.alpha!) && rawPosts[i]!.alpha! > 0 ? Number(rawPosts[i]!.alpha) : 1
+      const b = typeof rawPosts?.[i]?.beta === "number" && Number.isFinite(rawPosts[i]!.beta!) && rawPosts[i]!.beta! > 0 ? Number(rawPosts[i]!.beta) : 1
+      const n = Math.max(0, a + b - 2), mean = a / (a + b), ub95 = betaUB95(a, b)
+      return { name, a, b, n, mean, ub95 }
+    })
+    const anyObserved = stats.some((s) => s.a !== 1 || s.b !== 1)
+    let active = anyObserved ? stats.filter((s) => !(s.n >= 6 && s.ub95 < 0.25)) : stats
+    if (active.length === 0) active = stats
+    if (anyObserved) active = [...active].sort((u, v) => (Math.abs(v.ub95 - u.ub95) > 1e-9 ? v.ub95 - u.ub95 : u.name.localeCompare(v.name)))
+    const buildWith = (list: typeof active, slim: boolean): Record<string, unknown> => {
+      const keep = new Set(list.map((s) => s.name)), next: Record<string, unknown> = { ...x }
+      for (const k of ["shape_descriptions", "shape_inputs", "shape_answers", "shape_changes", "shape_consumes"]) {
+        const m = x[k]
+        if (typeof m === "object" && m !== null && !Array.isArray(m)) {
+          next[k] = Object.fromEntries(list.filter((s) => Object.hasOwn(m as object, s.name) && keep.has(s.name)).map((s) => {
+            const val = (m as Record<string, unknown>)[s.name]
+            return [s.name, slim && k === "shape_inputs" ? slimInputSchema(val) : (slim && k === "shape_descriptions" && typeof val === "string" ? val.slice(0, 140) : val)]
+          }))
+        }
+      }
+      if (anyObserved) {
+        const sp = Object.fromEntries(list.filter((s) => s.n > 0).map((s) => [s.name, { alpha: Math.round(s.a * 100) / 100, beta: Math.round(s.b * 100) / 100, mean: Math.round(s.mean * 1000) / 1000 }]))
+        if (Object.keys(sp).length > 0) next.shape_posteriors = sp
+      }
+      return outer.content === x ? { ...outer, content: next } : next
+    }
+    let built = buildWith(active, false)
+    if (JSON.stringify(built).length <= cap) return built
+    built = buildWith(active, true)
+    if (JSON.stringify(built).length <= cap || active.length <= 1) return built
+    let lo = 1, hi = active.length
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (JSON.stringify(buildWith(active.slice(0, mid), true)).length <= cap) lo = mid; else hi = mid - 1 }
+    return buildWith(active.slice(0, lo), true)
   }
   const episodeScopeRows = (): Row[] => used.filter((r) => isInput(r) || (rootId !== "" && (r.root === rootId || String(r.id) === rootId)))
   const scopeAllows = (schemaObj: unknown, epRows: Row[]): boolean => {
@@ -472,6 +505,7 @@ const make = async (p: Ask): Promise<Response> => {
     return inner === o ? nextInner : { ...o, content: nextInner }
   }
   const looked: unknown[] = [], answered: Array<{ type: string; answer: unknown }> = [], ownerShown: unknown[] = []
+  let remReadsBudget = readsBudget
   for (const marked of [schema.reads ?? []].flat() as object[]) {
     const { shown: mark, optional, ...pointer } = marked as Record<string, unknown>, ptr = await bound(pointer)
     if ("unbound" in ptr) { if (optional === true) continue; return fail(502, String(ptr.unbound)) }
@@ -483,8 +517,11 @@ const make = async (p: Ask): Promise<Response> => {
     if (pType === "conceptSearch" || (typeof rawBody === "object" && rawBody !== null && !Array.isArray(rawBody) && ((rawBody as Record<string, unknown>).shape === "conceptMatches" || ((rawBody as { content?: { shape?: unknown } }).content?.shape === "conceptMatches")))) {
       rawBody = await compactConceptSearch(rawBody)
     }
-    const body = boundReadRows(rawBody, pType)
-    looked.push(body); if (mark === true) ownerShown.push(body); answered.push({ type: pType, answer: body })
+    const fullAnswer = boundReadRows(rawBody, pType, remReadsBudget)
+    answered.push({ type: pType, answer: fullAnswer })
+    const promptBody = pType === "shapeDescriptions" ? await rankAndBoundShapeDescriptions(fullAnswer, declaredOnly, remReadsBudget) : fullAnswer
+    looked.push(promptBody); if (mark === true) ownerShown.push(promptBody)
+    remReadsBudget = Math.max(256, remReadsBudget - JSON.stringify(promptBody).length)
   }
   const inCap = Math.max(budget, INPUT_ROW_MAX), inKeep = new Set<string>(); let inSpent = 0
   for (const r of [...used.filter(isInput)].sort((a, b) => Number(b.seq ?? 0) - Number(a.seq ?? 0))) { const sz = JSON.stringify(unspent(r)).length; if (inKeep.size === 0 || inSpent + sz <= inCap) { inSpent += sz; inKeep.add(r.id) } }
@@ -518,7 +555,7 @@ const make = async (p: Ask): Promise<Response> => {
       || (r.shape === "world_changed" && r.role === "person" && ancestorIdsOf().has(String(r.id)))
     )
   const isTransientCallAnswer = (x: Row): boolean =>
-    hasCallAnswers && !isInput(x) && entryOf(x)?.whole !== true && !STATEFUL_CALL_SHAPES.has(String(x.shape)) && !isGradientRow(x)
+    hasCallAnswers && !isInput(x) && entryOf(x)?.whole !== true && entryOf(x)?.latest_by === undefined && !isGradientRow(x)
     && (answersOf?.(x) === true || (x.shape === "hop" && x.phase === "ended" && (x.kind === "call" || x.kind === "run")))
   const allowedTransientIds = hasCallAnswers
     ? new Set(newestFirst(used.filter(isTransientCallAnswer)).slice(0, TRANSIENT_CALL_ANSWER_CAP).map((r) => r.id))
@@ -580,84 +617,12 @@ const make = async (p: Ask): Promise<Response> => {
     return { shape: r.shape, id: r.id, bytes: JSON.stringify(unspent(r)).length, ...(typeof by === "string" && r[by] !== undefined ? { [by]: r[by] } : {}) }
   })
   const read = looked.flatMap((a) => Array.isArray(a) ? a.filter((x): x is Row => typeof x?.id === "string" && typeof x?.shape === "string" && ([x.input_refs].flat().some((id) => inputIds.includes(String(id))) || ownerShown.includes(a))) : [])
-  const rootAncRefs = isDetectorNoveltyRoot ? [rootRowOf()?.input_refs ?? []].flat().filter((x): x is string => typeof x === "string" && x !== "") : []
+  const rootAncRefs = rootRowOf()?.role === "detector" && rootRowOf()?.shape !== "gap"
+    ? [rootRowOf()?.input_refs ?? []].flat().filter((x): x is string => typeof x === "string" && x !== "")
+    : []
   const cited = [...new Set([...[...seen, ...read].map((r) => r.id), ...rootAncRefs])], shown = seen.map(shownAs)
-  const scrubHex = (s: string): string => s.replace(/\b[0-9a-f]{64}\b/gi, "<id>")
-  const headTail = (v: unknown, max = 180): string | undefined => {
-    if (typeof v !== "string") return undefined
-    const c = scrubHex(v.trim().replace(/\s+/g, " "))
-    return !c ? undefined : c.length <= max ? c : `${c.slice(0, Math.floor(max * 0.6))} ... ${c.slice(-Math.floor(max * 0.35))}`
-  }
-  const priorSteps: Array<Record<string, unknown>> = []
-  if (wantsOwnRequests || hasCallAnswers) {
-    if (!hasCallAnswers) await rootOf()
-    const allAnsweredCallIds = new Set(all.filter((r) => r.shape !== "hop" && typeof r.call_id === "string" && r.call_id !== "").map((r) => String(r.call_id)))
-    const evicted = all
-      .filter((r) => !isInput(r) && !fitted.has(r.id) && ofRoot(r) && (answersOf?.(r) === true || (r.shape === "hop" && r.phase === "ended" && (r.kind === "call" || r.kind === "run") && !allAnsweredCallIds.has(String(r.call_id ?? ""))) || (r.shape === "failure" && r.role === "walk") || isGradientRow(r)))
-      .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))
-    const STEP_KEYS = ["command", "path", "repo", "start_line", "end_line", "pattern", "query", "symbol", "exit_code", "status", "kind", "reason", "r", "why", "note", "ok", "passed", "pushed", "truncated", "cut", "bytes"] as const
-    const packed: Array<Record<string, unknown>> = []
-    let stepBytes = 0
-    for (let idx = evicted.length - 1; idx >= 0 && packed.length < 36; idx--) {
-      const r = evicted[idx]!
-      const sel = byIdAll.get(String(r.selection_ref)), req = sel?.from ? byIdAll.get(String(sel.from)) : (typeof r.request_ref === "string" ? byIdAll.get(r.request_ref) : undefined)
-      const ptr = (typeof req?.pointer === "object" && req.pointer !== null ? req.pointer : undefined) as Record<string, unknown> | undefined
-      const src = (r.shape === "hop" && typeof r.output === "object" && r.output !== null && !Array.isArray(r.output) ? r.output : r) as Record<string, unknown>
-      const entry: Record<string, unknown> = { seq: r.seq, shape: String(src.shape ?? r.shape) }
-      const callType = ptr?.type ?? r.pointer_type ?? r.call
-      if (typeof callType === "string" && callType !== "" && !/^[0-9a-f]{64}$/i.test(callType)) entry.call = callType
-      for (const k of STEP_KEYS) {
-        const val = src[k] !== undefined ? src[k] : (r[k] !== undefined ? r[k] : ptr?.[k])
-        if (typeof val === "number" || typeof val === "boolean") entry[k] = val
-        else if (typeof val === "string" && val !== "" && !/^[0-9a-f]{64}$/i.test(val)) entry[k] = scrubHex(val.slice(0, 140))
-      }
-      if (entry.path === undefined) {
-        const cwd = src.cwd ?? ptr?.cwd
-        if (typeof cwd === "string" && cwd !== "" && !/^[0-9a-f]{64}$/i.test(cwd)) entry.cwd = scrubHex(cwd.slice(0, 120))
-      }
-      const rawTxt = [src.stdout, src.stderr, src.content, src.text, src.body, src.start, src.note, src.why].find((x): x is string => typeof x === "string" && x.trim() !== "")
-      const pv = headTail(rawTxt, 180)
-      if (pv !== undefined) entry.preview = pv
-      const sz = JSON.stringify(entry).length + 1
-      if (stepBytes + sz > 4096) break
-      stepBytes += sz
-      packed.push(entry)
-    }
-    priorSteps.push(...packed.reverse())
-  }
-  const episodeRequests: Array<Record<string, unknown>> = []
-  if (p.shape === "answer" && hasCallAnswers && rootId !== undefined && rootId !== "") {
-    const ownReqs = all
-      .filter((r) => r.shape === "request" && r.root === rootId)
-      .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))
-      .slice(-16)
-    for (const req of ownReqs) {
-      const ptr = typeof req.pointer === "object" && req.pointer !== null ? req.pointer as Record<string, unknown> : undefined
-      const item: Record<string, unknown> = { seq: req.seq }
-      if (typeof ptr?.type === "string" && ptr.type !== "") item.call = ptr.type
-      if (typeof ptr?.target === "string" && ptr.target !== "") item.target = scrubHex(ptr.target.slice(0, 140))
-      if (typeof ptr?.shape_name === "string" && ptr.shape_name !== "") item.shape_name = scrubHex(ptr.shape_name.slice(0, 80))
-      if (typeof req.why === "string" && req.why.trim() !== "") item.why = scrubHex(req.why.trim().slice(0, 240))
-      if (typeof req.none === "string" && req.none.trim() !== "") item.none = scrubHex(req.none.trim().slice(0, 200))
-      episodeRequests.push(item)
-    }
-  }
-  const cutTails: Array<{ seq: unknown; shape: unknown; tail: string; omitted_keys?: string[] }> = []
-  if (hasCallAnswers) {
-    const CUT_META_KEYS = new Set(["id", "seq", "t", "writer", "role", "root", "selection_ref", "call_id", "input_refs", "pool_refs"])
-    const rawTails: Array<{ seq: number; item: { seq: unknown; shape: unknown; tail: string; omitted_keys?: string[] } }> = []
-    for (let idx = 0; idx < seen.length; idx++) {
-      const r = seen[idx]!
-      if (isInput(r) || shown[idx]?.cut !== true) continue
-      const src = (r.shape === "hop" && typeof r.output === "object" && r.output !== null && !Array.isArray(r.output) ? r.output : r) as Record<string, unknown>
-      const startStr = String(shown[idx]?.start ?? "")
-      const omittedKeys = Object.keys(src).filter((k) => !CUT_META_KEYS.has(k) && !startStr.includes(`"${k}":`)).slice(0, 20)
-      const longStr = [src.stdout, src.content, src.stderr, src.text, src.diff].find((x): x is string => typeof x === "string" && x.length > 400)
-      const tailText = longStr !== undefined ? scrubHex(longStr.slice(-600)) : scrubHex(JSON.stringify(unspent(src)).slice(-600))
-      rawTails.push({ seq: Number(r.seq ?? 0), item: { seq: r.seq, shape: r.shape, tail: tailText, ...(omittedKeys.length > 0 ? { omitted_keys: omittedKeys } : {}) } })
-    }
-    for (const t of rawTails.sort((a, b) => a.seq - b.seq).slice(-4)) cutTails.push(t.item)
-  }
+  const rowIdByConceptId = new Map<string, string>()
+  for (const r of [...seen, ...read]) if (typeof r.concept_id === "string" && r.concept_id !== "") { rowIdByConceptId.set(r.concept_id, String(r.id)); conceptIdsShown.push(r.concept_id) }
   let text = JSON.stringify({
     description: schema.description,
     ...(isInterpolate
@@ -672,9 +637,6 @@ const make = async (p: Ask): Promise<Response> => {
     inputs: shown,
     reads: looked,
     ...(omitted > 0 ? { omitted: `${omitted} older context rows are not shown` } : {}),
-    ...(priorSteps.length > 0 ? { prior_episode_steps: priorSteps } : {}),
-    ...(episodeRequests.length > 0 ? { episode_requests: episodeRequests } : {}),
-    ...(cutTails.length > 0 ? { cut_tails: cutTails } : {}),
     ...(namedNotShown.length > 0 ? { named_not_shown: `rows a shown refusal names that did not fit: ${namedNotShown.join(", ")}` } : {}),
     ...(notShownWhole.length > 0 ? { not_shown_whole: notShownWhole } : {}),
   })
@@ -773,12 +735,12 @@ const make = async (p: Ask): Promise<Response> => {
     for (let idx = 0; idx < validated.length; idx++) {
       const item = validated[idx]!
       const { context_omitted: _o, oldest_shown_seq: _s, root: _r, seq_resolved: _q, shown_dropped: _d, spend: _p, ...said } = item.payload
-      const usedConceptIds = Array.isArray(said.uses) ? said.uses.filter((x): x is string => typeof x === "string" && x.startsWith("concept_")) : []
+      const usedIds = [said.uses ?? []].flat().filter((x): x is string => typeof x === "string" && shownIds.has(x)).flatMap((x) => rowIdByConceptId.has(x) ? [rowIdByConceptId.get(x)!, x] : [x])
       const row = {
         ...said,
         shape: item.shape,
         schema_ref: item.schemaId,
-        input_refs: usedConceptIds.length > 0 ? [...new Set([...cited, ...usedConceptIds])] : cited,
+        input_refs: [...new Set([...inputIds, ...(rootId ? [rootId] : []), ...rootAncRefs, ...usedIds])],
         context_omitted: omitted,
         ...seqResolvedOf(),
         ...shownDroppedOf(),
@@ -861,9 +823,13 @@ const make = async (p: Ask): Promise<Response> => {
   const shownSeqs = used.filter((r) => fitted.has(r.id) && typeof r.seq === "number").map((r) => Number(r.seq))
   await rootOf()
   const { context_omitted: _o, oldest_shown_seq: _s, root: _r, seq_resolved: _q, shown_dropped: _d, spend: _p, ...said } = body as Record<string, unknown>
-  const usedConceptIds = Array.isArray(said.uses) ? said.uses.filter((x): x is string => typeof x === "string" && x.startsWith("concept_")) : []
+  const declaresUses = Boolean(typeof schema.schema === "object" && schema.schema !== null && typeof (schema.schema as { properties?: Record<string, unknown> }).properties?.uses === "object")
+  const validUsed = [said.uses ?? [], said.evidence_refs ?? [], said.event_ref ?? []].flat().filter((x): x is string => typeof x === "string" && shownIds.has(x)).flatMap((x) => rowIdByConceptId.has(x) ? [rowIdByConceptId.get(x)!, x] : [x])
+  const causalRefs = declaresUses
+    ? [...new Set([...inputIds, ...(rootId ? [rootId] : []), ...rootAncRefs, ...validUsed])]
+    : (validUsed.some((x) => x.startsWith("concept_")) ? [...new Set([...cited, ...validUsed])] : cited)
   const row = {
-    ...said, shape: p.shape, input_refs: usedConceptIds.length > 0 ? [...new Set([...cited, ...usedConceptIds])] : cited, context_omitted: omitted, ...seqResolvedOf(), ...shownDroppedOf(),
+    ...said, shape: p.shape, input_refs: causalRefs, context_omitted: omitted, ...seqResolvedOf(), ...shownDroppedOf(),
     ...(rootId ? { root: rootId } : {}), ...(shownSeqs.length > 0 ? { oldest_shown_seq: Math.min(...shownSeqs) } : {}),
     selection_ref: p.selection_ref, call_id: p.call_id, producer: String(typeof last.result.served_model === "string" && last.result.served_model !== "" ? last.result.served_model : last.result[last.field]), spend,
   }

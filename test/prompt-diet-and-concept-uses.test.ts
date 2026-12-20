@@ -150,7 +150,7 @@ describe("Stage 1 prompt diet and conceptSearch uses attribution", () => {
     expect(sd.shape_producers).toBeUndefined()
   })
 
-  test("[MUST-FAIL] transient answers_a_call rows are capped at newest 6 full rows with older steps flowing into prior_episode_steps", async () => {
+  test("[MUST-FAIL] transient answers_a_call rows are capped at newest 6 full rows without prior_episode_steps bloat", async () => {
     schemas = [{
       shape: "shape_schema", id: "s-ans", target: "answer", description: "answer",
       inputs: ["world_changed"], context: [{ answers_a_call: true, keep: true }], keep_share: 0.5,
@@ -170,8 +170,66 @@ describe("Stage 1 prompt diet and conceptSearch uses attribution", () => {
     const shownCallRows = (lastPrompt?.inputs ?? []).filter((r: Row) => r.shape === "fileContent")
     expect(shownCallRows.length).toBe(6)
     expect(shownCallRows.map((r: Row) => r.id)).toEqual(["out-5", "out-6", "out-7", "out-8", "out-9", "out-10"])
-    expect(Array.isArray(lastPrompt?.prior_episode_steps)).toBe(true)
-    expect(lastPrompt!.prior_episode_steps.length).toBeGreaterThanOrEqual(4)
+    expect(lastPrompt?.prior_episode_steps).toBeUndefined()
+  })
+
+  test("[MUST-FAIL] strict Law-1 causal input_refs + call/<tool> posterior pruning + reads_budget cap on shapeDescriptions", async () => {
+    schemas = [{
+      shape: "shape_schema", id: "s-req-post", target: "request", description: "request",
+      reads_budget: 2400,
+      inputs: ["world_changed"],
+      context: [{ shape: "repository", latest_by: "repo", keep: true }, { answers_a_call: true, keep: true }],
+      keep_share: 0.5,
+      reads: [{ type: "shapeDescriptions", declared: true }],
+      schema: {
+        type: "object",
+        properties: {
+          pointer: { type: "object", required: ["type"], properties: { type: { type: "string" } }, additionalProperties: true },
+          none: { type: "string" },
+          uses: { type: "array", items: { type: "string", "x-shown": "drop" } },
+        },
+      },
+    }]
+    shapeDescPayload = {
+      content: {
+        shape_inputs: {
+          collapsed_tool: { type: "object", properties: { a: { type: "string", description: "D".repeat(400) } } },
+          untried_probe: { type: "object", properties: { target: { type: "string", description: "D".repeat(400) } } },
+          proven_inspect: { type: "object", required: ["target"], properties: { target: { type: "string", description: "D".repeat(400) } } },
+        },
+        shape_descriptions: {
+          collapsed_tool: "always fails",
+          untried_probe: "untried probe tool",
+          proven_inspect: "proven inspect tool",
+        },
+      },
+    }
+    posteriorHandler = (cells) => Response.json({
+      posts: cells.map((c) => {
+        if (c.startsWith("call/collapsed_tool")) return { alpha: 1, beta: 14 } // 0/13 -> ub95 < 0.25 -> pruned
+        if (c.startsWith("call/proven_inspect")) return { alpha: 9, beta: 1 }  // 8/8 -> top ranked
+        return { alpha: 1, beta: 1 } // untried Beta(1,1) -> kept
+      }),
+    })
+    storeRows = [
+      { id: "sel-req", seq: 1, shape: "selection", role: "walk", root: "wc-1" },
+      { id: "wc-1", seq: 2, shape: "world_changed", role: "person", what: "inspect target" },
+      { id: "repo-unconsumed", seq: 3, shape: "repository", role: "owner", repo: "walk-vessel", branch: "dev" },
+      { id: "hs-1", seq: 4, shape: "hop", phase: "started", kind: "call", role: "walk", selection_ref: "sel-req", call_id: "c-1", pointer_type: "proven_inspect" },
+      { id: "obs-used", seq: 5, shape: "targetDescriptor", role: "walk", selection_ref: "sel-req", call_id: "c-1", root: "wc-1", target: "http://127.0.0.1:9000" },
+    ]
+    llmContent = JSON.stringify({ pointer: { type: "proven_inspect", target: "http://127.0.0.1:9000" }, uses: ["obs-used"] })
+
+    const res = await callProduce({ type: "request", shape: "request", selection_ref: "sel-req", input_refs: storeRows.map((r) => r.id) })
+    expect(res.status).toBe(200)
+    const sd = lastPrompt?.reads?.[0]?.content
+    expect(Object.keys(sd.shape_inputs)).toEqual(["proven_inspect", "untried_probe"])
+    expect(sd.shape_inputs.collapsed_tool).toBeUndefined()
+    expect(sd.shape_posteriors?.proven_inspect?.mean).toBe(0.9)
+    expect(JSON.stringify(lastPrompt?.reads?.[0]).length).toBeLessThanOrEqual(2400)
+    // Strict Law-1 causal input_refs: includes root wc-1 and cited obs-used, NEVER unconsumed repo-unconsumed!
+    expect(lastWrittenRow?.input_refs).toEqual(["wc-1", "obs-used"])
+    expect(lastWrittenRow?.input_refs).not.toContain("repo-unconsumed")
   })
 
   test("[MUST-FAIL] conceptSearch filters negative-lift concepts, ranks credited/non-story first, caps content at 1200 chars, and preserves cited concept_ids in uses and input_refs", async () => {

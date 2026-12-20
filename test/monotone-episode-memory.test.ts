@@ -104,7 +104,7 @@ const invokeRequest = async (refs: string[], selId: string) => {
   expect(res.status).toBe(200)
 }
 
-describe("monotone episode memory, redundant-hop elimination, and cut_tails", () => {
+describe("redundant-hop elimination, gradient retention, and anti-prosthetic purity", () => {
   test("[MUST-FAIL] drops started/produce/duplicate-call hops when answers_a_call is active while preserving orphan ended call hops", async () => {
     const ask: Row = { id: "ask-1", seq: 10, shape: "world_changed", role: "person", what: "check" }
     const sel: Row = { id: "sel-1", seq: 11, shape: "selection", role: "walk", root: "ask-1" }
@@ -125,50 +125,15 @@ describe("monotone episode memory, redundant-hop elimination, and cut_tails", ()
     expect(shownIds).not.toContain("h-end-dup")
     expect(shownIds).not.toContain("h-prod")
     expect(shownIds).not.toContain("h-orph-s")
+    expect(lastPrompt!.prior_episode_steps).toBeUndefined()
+    expect(lastPrompt!.cut_tails).toBeUndefined()
+    expect(lastPrompt!.episode_requests).toBeUndefined()
   })
 
-  test("[MUST-FAIL] evicted own-episode call outputs appear in chronological prior_episode_steps without 64-hex IDs and exclude foreign roots", async () => {
-    const ask: Row = { id: "ask-1", seq: 10, shape: "world_changed", role: "person", what: "debug" }
-    const otherAsk: Row = { id: "ask-2", seq: 11, shape: "world_changed", role: "person", what: "other" }
-    const sel: Row = { id: "sel-1", seq: 12, shape: "selection", role: "walk", root: "ask-1" }
-    const otherSel: Row = { id: "sel-2", seq: 13, shape: "selection", role: "walk", root: "ask-2" }
-    const hex64 = "a".repeat(64)
-    const rows: Row[] = [ask, otherAsk, sel, otherSel]
-    rows.push(
-      { id: "h-for", seq: 14, shape: "hop", role: "walk", root: "ask-2", selection_ref: otherSel.id, phase: "started", kind: "call", call_id: "c-for", pointer_type: "bounded_shell" },
-      { id: "bs-for", seq: 15, shape: "boundedShellResult", role: "walk", root: "ask-2", selection_ref: otherSel.id, call_id: "c-for", command: "foreign-cmd", exit_code: 0, stdout: "secret-foreign" },
-    )
-    for (let i = 1; i <= 10; i++) {
-      const cid = `c-${i}`
-      const pad = "x".repeat(2500)
-      rows.push(
-        { id: `h-${i}`, seq: 20 + i * 2, shape: "hop", role: "walk", root: "ask-1", selection_ref: sel.id, phase: "started", kind: "call", call_id: cid, pointer_type: "bounded_shell" },
-        { id: `bs-${i}`, seq: 21 + i * 2, shape: "boundedShellResult", role: "walk", root: "ask-1", selection_ref: sel.id, call_id: cid, command: `cmd-${i}`, exit_code: 0, stdout: `HEAD-${i} ${hex64} ${pad} TAIL-${i}` },
-      )
-    }
-    storeRows = rows
-    await invokeRequest(rows.map((r) => r.id), sel.id)
-
-    const shownIds = (lastPrompt!.inputs as Row[]).map((r) => r.id)
-    expect(shownIds).toContain("bs-10")
-    expect(shownIds).not.toContain("bs-1")
-    const steps = (lastPrompt!.prior_episode_steps ?? []) as Array<Record<string, unknown>>
-    expect(steps.length).toBeGreaterThan(0)
-    expect(steps[0]!.command).toBe("cmd-1")
-    expect(String(steps[0]!.preview)).toContain("HEAD-1")
-    expect(String(steps[0]!.preview)).toContain("TAIL-1")
-    for (let i = 1; i < steps.length; i++) expect(Number(steps[i]!.seq)).toBeGreaterThan(Number(steps[i - 1]!.seq))
-    const serialized = JSON.stringify(steps)
-    expect(serialized).not.toContain(hex64)
-    expect(serialized).not.toContain("foreign-cmd")
-    expect(steps.every((s) => !("id" in s))).toBe(true)
-  })
-
-  test("[MUST-FAIL] shown row exceeding 8192B keeps clip() keys intact while cut_tails exposes trailing 600 chars", async () => {
+  test("[MUST-FAIL] shown row exceeding 8192B keeps clip() keys intact without synthetic cut_tails bloat", async () => {
     const ask: Row = { id: "ask-1", seq: 10, shape: "world_changed", role: "person", what: "grep" }
     const sel: Row = { id: "sel-1", seq: 11, shape: "selection", role: "walk", root: "ask-1" }
-    const hex64 = "b".repeat(64)
-    const bigStdout = `${"line\n".repeat(1700)}src/summary.ts:33: call_id ignored ${hex64}\n`
+    const bigStdout = `${"line\n".repeat(1700)}src/summary.ts:33: call_id ignored\n`
     const h: Row = { id: "h-1", seq: 12, shape: "hop", role: "walk", root: "ask-1", selection_ref: sel.id, phase: "started", kind: "call", call_id: "c1", pointer_type: "bounded_shell" }
     const bs: Row = { id: "bs-1", seq: 13, shape: "boundedShellResult", role: "walk", root: "ask-1", selection_ref: sel.id, call_id: "c1", command: "git grep -n call_id src/", exit_code: 0, stdout: bigStdout }
     storeRows = [ask, sel, h, bs]
@@ -177,10 +142,7 @@ describe("monotone episode memory, redundant-hop elimination, and cut_tails", ()
     const shownBs = (lastPrompt!.inputs as Row[]).find((r) => r.id === "bs-1")!
     expect(Object.keys(shownBs)).toEqual(["id", "shape", "role", "cut", "bytes", "start"])
     expect(shownBs.cut).toBe(true)
-    const tails = (lastPrompt!.cut_tails ?? []) as Array<{ seq: number; shape: string; tail: string }>
-    expect(tails).toHaveLength(1)
-    expect(tails[0]!.tail).toContain("src/summary.ts:33: call_id ignored")
-    expect(tails[0]!.tail).not.toContain(hex64)
+    expect(lastPrompt!.cut_tails).toBeUndefined()
   })
 
   test("[MUST-FAIL] person r=0 outcome and stall warning survive >20 large reads even with low posterior", async () => {

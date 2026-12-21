@@ -294,6 +294,20 @@ describe("Stage 1 prompt diet and conceptSearch uses attribution", () => {
     for (const p of provenNames) expect(shownKeys).toContain(p)
     expect(shownKeys.length).toBe(75)
     expect(JSON.stringify(lastPrompt?.reads?.[0]).length).toBeLessThanOrEqual(16384)
+
+    // Even when registry grows to 130 tools with nested properties (forcing truncation under 16KiB), proven (alpha > 1) tools NEVER drop below untried Beta(1,1) bindings
+    for (let i = 66; i <= 120; i++) {
+      const n = `hz_untried_feed_${i}`
+      shapeInputs[n] = { type: "object", required: ["id", "spec"], properties: { id: { type: "string" }, spec: { type: "object", properties: { method: { type: "string" }, path: { type: "string" }, format: { type: "string" } } } } }
+      shapeDescs[n] = `Untried bound feed ${n} ${"Y".repeat(120)}`
+    }
+    shapeDescPayload = { content: { shape_inputs: shapeInputs, shape_descriptions: shapeDescs } }
+    const res130 = await callProduce({ type: "request", shape: "request", selection_ref: "sel-75", input_refs: ["sel-75", "wc-75"] })
+    expect(res130.status).toBe(200)
+    const shown130 = Object.keys(lastPrompt?.reads?.[0]?.content?.shape_inputs ?? {})
+    for (const p of provenNames) expect(shown130).toContain(p)
+    expect(shown130.length).toBeGreaterThanOrEqual(80)
+    expect(JSON.stringify(lastPrompt?.reads?.[0]).length).toBeLessThanOrEqual(16384)
   })
 
   test("[MUST-FAIL] conceptSearch filters negative-lift concepts, ranks credited/non-story first, caps content at 1200 chars, and preserves cited concept_ids in uses and input_refs", async () => {

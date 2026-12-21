@@ -385,32 +385,30 @@ const make = async (p: Ask): Promise<Response> => {
     const anyObserved = stats.some((s) => s.a !== 1 || s.b !== 1)
     let active = anyObserved ? stats.filter((s) => !(s.n >= 6 && s.ub95 < 0.25)) : stats
     if (active.length === 0) active = stats
-    if (anyObserved) active = [...active].sort((u, v) => (Math.abs(v.ub95 - u.ub95) > 1e-9 ? v.ub95 - u.ub95 : (Math.abs(v.mean - u.mean) > 1e-9 ? v.mean - u.mean : u.name.localeCompare(v.name))))
-    const buildWith = (list: typeof active, slim: boolean): Record<string, unknown> => {
-      const keep = new Set(list.map((s) => s.name)), next: Record<string, unknown> = slim ? {} : { ...x }
-      const keys = slim ? ["shape_descriptions", "shape_inputs"] : ["shape_descriptions", "shape_inputs", "shape_answers", "shape_changes", "shape_consumes"]
+    if (anyObserved) active = [...active].sort((u, v) => ((v.a > 1 ? 1 : 0) - (u.a > 1 ? 1 : 0)) || (Math.abs(v.ub95 - u.ub95) > 1e-9 ? v.ub95 - u.ub95 : (Math.abs(v.mean - u.mean) > 1e-9 ? v.mean - u.mean : u.name.localeCompare(v.name))))
+    const buildWith = (list: typeof active, tier: 0 | 1 | 2): Record<string, unknown> => {
+      const keep = new Set(list.map((s) => s.name)), next: Record<string, unknown> = tier > 0 ? {} : { ...x }
+      const keys = tier > 0 ? ["shape_descriptions", "shape_inputs"] : ["shape_descriptions", "shape_inputs", "shape_answers", "shape_changes", "shape_consumes"]
       for (const k of keys) {
         const m = x[k]
         if (typeof m === "object" && m !== null && !Array.isArray(m)) {
           next[k] = Object.fromEntries(list.filter((s) => Object.hasOwn(m as object, s.name) && keep.has(s.name)).map((s) => {
             const val = (m as Record<string, unknown>)[s.name]
-            return [s.name, slim && k === "shape_inputs" ? slimInputSchema(val) : (slim && k === "shape_descriptions" && typeof val === "string" ? val.slice(0, 80) : val)]
+            return [s.name, tier > 0 && k === "shape_inputs" ? slimInputSchema(val) : (tier > 0 && k === "shape_descriptions" && typeof val === "string" ? val.slice(0, tier > 1 ? 36 : 80) : val)]
           }))
         }
       }
-      if (anyObserved) {
-        const sp = Object.fromEntries(list.filter((s) => s.n > 0).map((s) => [s.name, slim ? [Math.round(s.a * 10) / 10, Math.round(s.b * 10) / 10] : { alpha: Math.round(s.a * 100) / 100, beta: Math.round(s.b * 100) / 100, mean: Math.round(s.mean * 1000) / 1000 }]))
+      if (anyObserved && tier < 2) {
+        const sp = Object.fromEntries(list.filter((s) => s.n > 0).map((s) => [s.name, tier > 0 ? [Math.round(s.a * 10) / 10, Math.round(s.b * 10) / 10] : { alpha: Math.round(s.a * 100) / 100, beta: Math.round(s.b * 100) / 100, mean: Math.round(s.mean * 1000) / 1000 }]))
         if (Object.keys(sp).length > 0) next.shape_posteriors = sp
       }
       return outer.content === x ? { ...outer, content: next } : next
     }
-    let built = buildWith(active, false)
-    if (JSON.stringify(built).length <= cap) return built
-    built = buildWith(active, true)
-    if (JSON.stringify(built).length <= cap || active.length <= 1) return built
+    for (const t of [0, 1, 2] as const) { const b = buildWith(active, t); if (JSON.stringify(b).length <= cap) return b }
+    if (active.length <= 1) return buildWith(active, 2)
     let lo = 1, hi = active.length
-    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (JSON.stringify(buildWith(active.slice(0, mid), true)).length <= cap) lo = mid; else hi = mid - 1 }
-    return buildWith(active.slice(0, lo), true)
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (JSON.stringify(buildWith(active.slice(0, mid), 2)).length <= cap) lo = mid; else hi = mid - 1 }
+    return buildWith(active.slice(0, lo), 2)
   }
   const episodeScopeRows = (): Row[] => used.filter((r) => isInput(r) || (rootId !== "" && (r.root === rootId || String(r.id) === rootId)))
   const scopeAllows = (schemaObj: unknown, epRows: Row[]): boolean => {

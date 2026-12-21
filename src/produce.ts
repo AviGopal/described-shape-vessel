@@ -379,13 +379,13 @@ const make = async (p: Ask): Promise<Response> => {
     const stats = names.map((name, i) => {
       const a = typeof rawPosts[i]?.alpha === "number" && Number.isFinite(rawPosts[i]!.alpha!) && rawPosts[i]!.alpha! > 0 ? Number(rawPosts[i]!.alpha) : 1
       const b = typeof rawPosts[i]?.beta === "number" && Number.isFinite(rawPosts[i]!.beta!) && rawPosts[i]!.beta! > 0 ? Number(rawPosts[i]!.beta) : 1
-      const n = Math.max(0, a + b - 2), mean = a / (a + b), ub95 = betaUB95(a, b), tier = a > 1.01 ? 2 : b <= 1.01 ? 1 : 0
-      return { name, a, b, n, mean, ub95, tier }
+      const n = Math.max(0, a + b - 2), mean = a / (a + b), ub95 = betaUB95(a, b)
+      return { name, a, b, n, mean, ub95 }
     })
     const anyObserved = stats.some((s) => s.a !== 1 || s.b !== 1)
     let active = anyObserved ? stats.filter((s) => !(s.n >= 6 && s.ub95 < 0.25)) : stats
     if (active.length === 0) active = stats
-    if (anyObserved) active = [...active].sort((u, v) => (v.tier - u.tier) || (Math.abs(v.ub95 - u.ub95) > 1e-9 ? v.ub95 - u.ub95 : u.name.localeCompare(v.name)))
+    if (anyObserved) active = [...active].sort((u, v) => (Math.abs(v.ub95 - u.ub95) > 1e-9 ? v.ub95 - u.ub95 : (Math.abs(v.mean - u.mean) > 1e-9 ? v.mean - u.mean : u.name.localeCompare(v.name))))
     const buildWith = (list: typeof active, slim: boolean): Record<string, unknown> => {
       const keep = new Set(list.map((s) => s.name)), next: Record<string, unknown> = slim ? {} : { ...x }
       const keys = slim ? ["shape_descriptions", "shape_inputs"] : ["shape_descriptions", "shape_inputs", "shape_answers", "shape_changes", "shape_consumes"]
@@ -489,6 +489,7 @@ const make = async (p: Ask): Promise<Response> => {
     const keptMatches: Array<{ match: Record<string, unknown>; credited: number; nonStory: number; mean: number; idx: number }> = []
     for (let idx = 0; idx < rawMatches.length; idx++) {
       const m = rawMatches[idx]!
+      if (typeof m.score === "number" && Number.isFinite(m.score) && m.score < 0.25) continue
       const id = typeof m.id === "string" ? m.id : ""
       const post = id ? postById.get(id) : undefined
       let mean = 0.5
@@ -569,9 +570,11 @@ const make = async (p: Ask): Promise<Response> => {
   const isTransientCallAnswer = (x: Row): boolean =>
     hasCallAnswers && !isInput(x) && entryOf(x)?.whole !== true && entryOf(x)?.latest_by === undefined && !isGradientRow(x)
     && (answersOf?.(x) === true || (x.shape === "hop" && x.phase === "ended" && (x.kind === "call" || x.kind === "run")))
-  const allowedTransientIds = hasCallAnswers
-    ? new Set(newestFirst(used.filter(isTransientCallAnswer)).slice(0, TRANSIENT_CALL_ANSWER_CAP).map((r) => r.id))
-    : undefined
+  const allowedTransientIds = hasCallAnswers ? (() => {
+    const counts = new Map<string, number>(), keep = new Set<string>()
+    for (const r of newestFirst(used.filter(isTransientCallAnswer))) { const k = String(r.shape), n = counts.get(k) ?? 0; if (n < TRANSIENT_CALL_ANSWER_CAP) { counts.set(k, n + 1); keep.add(r.id) } }
+    return keep
+  })() : undefined
   const withinTransientCap = (x: Row): boolean => !isTransientCallAnswer(x) || (allowedTransientIds?.has(x.id) ?? true)
   const kept = share > 0 ? used.filter((r) => !isInput(r) && entryOf(r)?.keep === true && withinTransientCap(r) && (ofRoot(r) || sharedOwner(r))) : []
   const citesInput = (r: Row): boolean => [r.input_refs].flat().some((id) => inputIds.includes(String(id)))

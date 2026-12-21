@@ -171,6 +171,16 @@ describe("Stage 1 prompt diet and conceptSearch uses attribution", () => {
     expect(shownCallRows.length).toBe(6)
     expect(shownCallRows.map((r: Row) => r.id)).toEqual(["out-5", "out-6", "out-7", "out-8", "out-9", "out-10"])
     expect(lastPrompt?.prior_episode_steps).toBeUndefined()
+
+    for (let j = 1; j <= 6; j++) {
+      storeRows.push({ id: `sel-sh-${j}`, seq: 60 + j * 3, shape: "selection", role: "walk", root: "wc-1", a: "call/bounded_shell" })
+      storeRows.push({ id: `hsh-${j}`, seq: 61 + j * 3, shape: "hop", phase: "started", kind: "call", role: "walk", selection_ref: `sel-sh-${j}`, call_id: `shid-${j}`, pointer_type: "bounded_shell" })
+      storeRows.push({ id: `sh-out-${j}`, seq: 62 + j * 3, shape: "boundedShellResult", role: "walk", selection_ref: `sel-sh-${j}`, call_id: `shid-${j}`, root: "wc-1", stdout: `cmd-${j}` })
+    }
+    const resMixed = await callProduce({ input_refs: storeRows.map((r) => r.id) })
+    expect(resMixed.status).toBe(200)
+    expect((lastPrompt?.inputs ?? []).filter((r: Row) => r.shape === "fileContent").length).toBe(6)
+    expect((lastPrompt?.inputs ?? []).filter((r: Row) => r.shape === "boundedShellResult").length).toBe(6)
   })
 
   test("[MUST-FAIL] strict Law-1 causal input_refs + call/<tool> posterior pruning + reads_budget cap on shapeDescriptions", async () => {
@@ -304,8 +314,9 @@ describe("Stage 1 prompt diet and conceptSearch uses attribution", () => {
       shape: "conceptMatches",
       matches: [
         { id: "concept_bad_noise", shape: "story", summary: "noisy", content: "bad" },
-        { id: "concept_raw_story", shape: "story", summary: "uncredited story", content: "raw" },
-        { id: "concept_good_fact", shape: "finding", summary: "credited finding", content: "x".repeat(2000) },
+        { id: "concept_low_lexical", shape: "story", summary: "unrelated http token hit", content: "http://example.com", score: 0.125 },
+        { id: "concept_raw_story", shape: "story", summary: "uncredited story", content: "raw", score: 0.5 },
+        { id: "concept_good_fact", shape: "finding", summary: "credited finding", content: "x".repeat(2000), score: 0.75 },
       ],
     }
     posteriorHandler = (cells) => Response.json({

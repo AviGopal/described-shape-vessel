@@ -299,7 +299,7 @@ const make = async (p: Ask): Promise<Response> => {
   }
   const wantsOwnRequests = p.shape === "request" && wanted.some((x) => (typeof x === "string" ? x === "request" : typeof x === "object" && x !== null && (x as { shape?: unknown }).shape === "request"))
   const recentReqIds = wantsOwnRequests
-    ? new Set(all.filter((r) => r.shape === "request" && (rootId === "" || r.root === rootId)).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).slice(-8).map((r) => r.id))
+    ? new Set(all.filter((r) => r.shape === "request" && (rootId === "" || r.root === rootId)).sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).slice(-20).map((r) => r.id))
     : undefined
   const isWhole = (r: Row): boolean => !isInput(r) && entryOf(r)?.whole === true
   const compactReq = (r: Row): Row => {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { type Fake, fake, freePort, healthy, run, until } from "./harness"
+import { check } from "../src/check"
 
 const NODE_KEY = "node-key-prompt-diet-test"
 type Row = Record<string, any>

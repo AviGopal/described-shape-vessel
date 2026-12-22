@@ -18,7 +18,7 @@ type Entry = { whole?: unknown; latest_by?: unknown; covers?: { shape?: unknown;
 type Ending = { stop_reason?: string; output_tokens?: number }
 
 const INPUT_ROW_MAX = 96 * 1024, CONTEXT_ROW_MAX = 8 * 1024, CONTEXT_BUDGET = 192 * 1024
-const TRANSIENT_CALL_ANSWER_CAP = 6, CONCEPT_CONTENT_MAX = 1200
+const TRANSIENT_CALL_ANSWER_CAP = 6, TRANSIENT_PATH_PER_PATH_CAP = 2, TRANSIENT_PATH_TOTAL_CAP = 16, CONCEPT_CONTENT_MAX = 1200
 const validBudget = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v >= 4096 && v <= 262144 ? v : undefined
 const betaUB95 = (a: number, b: number): number => {
   const s = a + b; if (s <= 0) return 1
@@ -569,8 +569,30 @@ const make = async (p: Ask): Promise<Response> => {
     hasCallAnswers && !isInput(x) && entryOf(x)?.whole !== true && entryOf(x)?.latest_by === undefined && !isGradientRow(x)
     && (answersOf?.(x) === true || (x.shape === "hop" && x.phase === "ended" && (x.kind === "call" || x.kind === "run")))
   const allowedTransientIds = hasCallAnswers ? (() => {
-    const counts = new Map<string, number>(), keep = new Set<string>()
-    for (const r of newestFirst(used.filter(isTransientCallAnswer))) { const k = String(r.shape), n = counts.get(k) ?? 0; if (n < TRANSIENT_CALL_ANSWER_CAP) { counts.set(k, n + 1); keep.add(r.id) } }
+    const unpathedCounts = new Map<string, number>()
+    const pathedTotalCounts = new Map<string, number>()
+    const pathedPerPathCounts = new Map<string, number>()
+    const keep = new Set<string>()
+    for (const r of newestFirst(used.filter(isTransientCallAnswer))) {
+      const shape = String(r.shape)
+      const path = typeof r.path === "string" && r.path !== "" ? r.path : undefined
+      if (path !== undefined) {
+        const total = pathedTotalCounts.get(shape) ?? 0
+        const pathKey = `${shape}\0${path}`
+        const perPath = pathedPerPathCounts.get(pathKey) ?? 0
+        if (total < TRANSIENT_PATH_TOTAL_CAP && perPath < TRANSIENT_PATH_PER_PATH_CAP) {
+          pathedTotalCounts.set(shape, total + 1)
+          pathedPerPathCounts.set(pathKey, perPath + 1)
+          keep.add(r.id)
+        }
+      } else {
+        const n = unpathedCounts.get(shape) ?? 0
+        if (n < TRANSIENT_CALL_ANSWER_CAP) {
+          unpathedCounts.set(shape, n + 1)
+          keep.add(r.id)
+        }
+      }
+    }
     return keep
   })() : undefined
   const withinTransientCap = (x: Row): boolean => !isTransientCallAnswer(x) || (allowedTransientIds?.has(x.id) ?? true)

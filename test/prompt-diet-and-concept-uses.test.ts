@@ -183,6 +183,39 @@ describe("Stage 1 prompt diet and conceptSearch uses attribution", () => {
     expect((lastPrompt?.inputs ?? []).filter((r: Row) => r.shape === "boundedShellResult").length).toBe(6)
   })
 
+  test("[MUST-FAIL] path-carrying transient call-answer rows retain up to 2 per path up to 16 total per shape", async () => {
+    schemas = [{
+      shape: "shape_schema", id: "s-ans-path", target: "answer", description: "answer",
+      inputs: ["world_changed"], context: [{ answers_a_call: true, keep: true }], keep_share: 0.5,
+      schema: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
+    }]
+    storeRows = [
+      { id: "sel-root", seq: 1, shape: "selection", role: "walk", root: "wc-path" },
+      { id: "wc-path", seq: 2, shape: "world_changed", role: "person", what: "multi-file read test" },
+    ]
+    // Generate reads across 8 distinct file paths (3 reads each = 24 reads total)
+    let seq = 10
+    for (let f = 1; f <= 8; f++) {
+      const filePath = `/workspace/file-${f}.ts`
+      for (let r = 1; r <= 3; r++) {
+        seq++
+        storeRows.push({ id: `sel-r-${f}-${r}`, seq: seq++, shape: "selection", role: "walk", root: "wc-path", a: "call/codeRead" })
+        storeRows.push({ id: `hop-${f}-${r}`, seq: seq++, shape: "hop", phase: "started", kind: "call", role: "walk", selection_ref: `sel-r-${f}-${r}`, call_id: `cid-${f}-${r}`, pointer_type: "codeRead" })
+        storeRows.push({ id: `rd-${f}-${r}`, seq: seq++, shape: "codeReadResult", role: "walk", selection_ref: `sel-r-${f}-${r}`, call_id: `cid-${f}-${r}`, root: "wc-path", path: filePath, content: `read-${f}-${r}` })
+      }
+    }
+    const res = await callProduce({ input_refs: storeRows.map((r) => r.id) })
+    expect(res.status).toBe(200)
+    const shownReads = (lastPrompt?.inputs ?? []).filter((r: Row) => r.shape === "codeReadResult")
+    // 8 distinct paths * 2 newest per path = 16 total rows (hitting the 16 cap)
+    expect(shownReads.length).toBe(16)
+    for (let f = 1; f <= 8; f++) {
+      const pathRows = shownReads.filter((r: Row) => r.path === `/workspace/file-${f}.ts`)
+      expect(pathRows.length).toBe(2)
+      expect(pathRows.map((r: Row) => r.id)).toEqual([`rd-${f}-2`, `rd-${f}-3`])
+    }
+  })
+
   test("[MUST-FAIL] strict Law-1 causal input_refs + call/<tool> posterior pruning + reads_budget cap on shapeDescriptions", async () => {
     schemas = [{
       shape: "shape_schema", id: "s-req-post", target: "request", description: "request",

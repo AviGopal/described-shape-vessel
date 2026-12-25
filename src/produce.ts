@@ -251,17 +251,16 @@ const make = async (p: Ask): Promise<Response> => {
   const ownSelection = (sel: Row): boolean => typeof sel.root === "string" && sel.root !== "" && rootId !== undefined && rootId !== "" && !elsewhere(sel)
   await rootOf()
   const CALL_ANSWER_EXCLUDED = new Set(["request", "answer", "outcome", "due", "land_verdict", "shape_schema", p.shape])
-  const answersOf = hasCallAnswers ? (() => {
-    const ownSel = (sid: unknown): boolean => { const s = byIdAll.get(String(sid)); return s !== undefined && s.shape === "selection" && (rootId === "" || s.root === rootId) }
-    const calls = new Set(all.filter((r) => r.shape === "hop" && r.phase === "started" && (r.kind === "call" || r.kind === "run") && ownSel(r.selection_ref) && typeof r.call_id === "string").map((r) => String(r.call_id)))
-    return (r: Record<string, unknown>): boolean => {
-      if (unseeded && rootId !== "" && String(r.id) === rootId) return true
-      if (r.shape !== "hop" && typeof r.call_id === "string" && calls.has(r.call_id)) return true
-      if (r.role === SHAPE.DESCRIBED && !CALL_ANSWER_EXCLUDED.has(String(r.shape)) && (ownSel(r.selection_ref) || (rootId !== "" && r.root === rootId))) return true
-      if (r.role === "person" && (r.shape === "land_verdict" || r.shape === "outcome")) return true
-      return false
-    }
-  })() : undefined
+  const ownSel = (sid: unknown): boolean => { const s = byIdAll.get(String(sid)); return s !== undefined && s.shape === "selection" && (rootId === "" || s.root === rootId || sameGap(String(s.root))) }
+  const ownCalls = new Set(all.filter((r) => r.shape === "hop" && r.phase === "started" && (r.kind === "call" || r.kind === "run") && ownSel(r.selection_ref) && typeof r.call_id === "string").map((r) => String(r.call_id)))
+  const ofEpisode = (r: Row): boolean => rootId !== "" && (r.root === rootId || String(r.id) === rootId || sameGap(String(r.root ?? "")) || sameGap(String(r.id)) || ownSel(r.selection_ref) || (r.shape !== "hop" && typeof r.call_id === "string" && ownCalls.has(r.call_id)))
+  const answersOf = hasCallAnswers ? ((r: Record<string, unknown>): boolean => {
+    if (unseeded && rootId !== "" && String(r.id) === rootId) return true
+    if (r.shape !== "hop" && typeof r.call_id === "string" && ownCalls.has(r.call_id)) return true
+    if (r.role === SHAPE.DESCRIBED && !CALL_ANSWER_EXCLUDED.has(String(r.shape)) && (ownSel(r.selection_ref) || (rootId !== "" && r.root === rootId))) return true
+    if (r.role === "person" && (r.shape === "land_verdict" || r.shape === "outcome")) return true
+    return false
+  }) : undefined
 
   let used = all.flatMap((r) => {
     const e = wanted.find((x) => matches(r, x, answersOf)) as Entry | undefined
@@ -410,7 +409,7 @@ const make = async (p: Ask): Promise<Response> => {
     while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (JSON.stringify(buildWith(active.slice(0, mid), 2)).length <= cap) lo = mid; else hi = mid - 1 }
     return buildWith(active.slice(0, lo), 2)
   }
-  const episodeScopeRows = (): Row[] => used.filter((r) => isInput(r) || (rootId !== "" && (r.root === rootId || String(r.id) === rootId)))
+  const episodeScopeRows = (): Row[] => all.filter((r) => isInput(r) || ofEpisode(r))
   const scopeAllows = (schemaObj: unknown, epRows: Row[]): boolean => {
     const reqAny = typeof schemaObj === "object" && schemaObj !== null ? (schemaObj as Record<string, unknown>)["x-requires-any"] : undefined
     if (!Array.isArray(reqAny) || reqAny.length === 0) return true
